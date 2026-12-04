@@ -373,6 +373,10 @@ Follow the [release procedure](references/releasing.md): review → choose an un
 
 The tag-only workflow is a source change for future releases; historical tags retain their original workflow snapshots. Any security findings must be resolved before the audit gate can pass.
 
+### Unreleased
+
+- `rules.md` now states the coordinator's objective to keep its own conversation small by delegating detailed work and asking for focused reports.
+
 ### 0.13.0 — worker worktrees and operational rules
 
 - Require explicit worker worktree/branch configuration, with automatic packaged operating instructions.

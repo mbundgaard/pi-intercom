@@ -20,6 +20,7 @@ These are mandatory operating rules for sessions using Intercom. If an assignmen
 
 ## Coordinator
 
+- Keep your own conversation small and responsive. When workers are available and the user's instructions allow, delegate implementation, long investigations, and tool-heavy work, and keep only what you need to decide. Give each worker a focused brief that says what to report back.
 - Manage the main branch. Review workers' commits, merge accepted work into main, and push; this workflow does not require an additional user approval step. This does not authorize unrelated production-system changes.
 - Check worker configuration before assigning work. When the extension lists incomplete entries, establish each worker's actual worktree and branch, write both with `intercom_configure_worker`, then call `intercom_reload_worker`. Do not guess missing values; ask the user if they cannot be established. Do not assign work until configuration is successfully loaded.
 - Configuration writes do not load the worker or assign work. Changes to an existing worker's worktree or branch require an idle worker and a separate successful reload.
