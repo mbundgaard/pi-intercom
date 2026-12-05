@@ -46,7 +46,7 @@ Immediately before the stop, worker closure reads one inventory with `terminal.l
 
 - **The inventory is complete.** `hidden_finished` must be 0. The field counts the finished terminals a listing left out: with `all` it is 0 however many finished terminals the history holds, and without `all` it is the number hidden. Zero therefore proves the core honoured `all`; it does not require an empty history.
 - **No other machine is added to this core**, connected or not. Core 0.1.18 includes `machines` in the listing only when at least one machine has been added, although its schema lists the key as required. An absent key is not taken as the answer: Intercom then asks `machine.list` and requires an empty list. A key that is present must be an empty array. A core that does not offer `machine.list` is refused.
-- **Target and coordinator are live, local terminals** with the recorded creation time and foreground process, and no live terminal descends from the target.
+- **Target and coordinator are live, local terminals** with the recorded creation time and foreground process, and no live terminal descends from the target. Every live terminal must show complete ancestry in the inventory, through finished ancestors up to a terminal without a parent. A live terminal whose parent has been removed from the core's history refuses the close, because it could descend from the target; that includes the target itself. A finished terminal cannot be a live descendant, so a finished record whose parent was removed is ignored.
 
 ## Validation boundaries
 

@@ -142,8 +142,11 @@ async function noForeignMachines(list: any, query: CoreCall): Promise<void> {
   requireProof(Array.isArray(added?.machines) && added.machines.length === 0);
 }
 
-/** Include finished ancestors too. Missing ancestry, cycles, duplicate addresses
- * and unknown states fail closed. `hidden_finished` counts the finished terminals a
+/** Every LIVE terminal needs complete ancestry: walk through finished ancestors
+ * too, and fail closed on a missing parent, a cycle, a duplicate address or an
+ * unknown state. A finished terminal cannot be a live descendant, so its own
+ * ancestry is not required: the core lets a finished parent be removed from its
+ * history while the child's record stays. `hidden_finished` counts the finished terminals a
  * listing left out: zero proves the core honoured `all` and the inventory is
  * complete, however many finished terminals its history holds.
  * Core children normally end with their parent; outlive-parent is NOT permission
@@ -160,11 +163,11 @@ function noDescendants(list: any, target: WorkerPaneIdentity, own: WorkerPaneIde
   live(records.get(target.terminalId), target, targetCreated);
   live(records.get(own.terminalId), own, ownCreated);
   for (const r of records.values()) {
+    if (r.state !== 'live') continue;
     const seen = new Set<string>([r.address]);
     let parent = r.parent;
     while (parent != null) {
-      requireProof(!seen.has(parent) && records.has(parent));
-      requireProof(r.state !== 'live' || parent !== target.terminalId);
+      requireProof(!seen.has(parent) && records.has(parent) && parent !== target.terminalId);
       seen.add(parent); parent = records.get(parent).parent;
     }
   }

@@ -107,6 +107,30 @@ test('any other machine, an unanswered machine question or an incomplete invento
     assert.equal(f.value.spaces[0].tabs.length, 2, name);
   }
 });
+test('a finished terminal whose parent was removed from history does not block the close', async t => {
+  const f = await fixture(t);
+  f.records.set('t5', finished('t5', 't4')); // t4 ended and was removed; only its finished child remains.
+  f.records.set('t6', finished('t6', 't5'));
+  assert.deepEqual(await f.c.close(f.identity, 'worker', f.guard, f.commit), { paneClosed: true, workerExited: true });
+  assert.equal(methods(f).filter(m => m === 'terminal.kill').length, 1);
+});
+test('live terminals with unknown or looping ancestry, or behind a finished child of the target, still refuse', async t => {
+  const live = (address, parent) => ({ address, state: 'live', created_ms: 3, foreground: { pid: 300 }, parent });
+  const cases = {
+    'live terminal whose parent was removed': f => { f.records.set('t5', live('t5', 't4')); },
+    'live terminal behind a finished terminal whose parent was removed': f => { f.records.set('t5', finished('t5', 't4')); f.records.set('t6', live('t6', 't5')); },
+    'live terminal behind a finished child of the target': f => { f.records.set('t5', finished('t5', 't2')); f.records.set('t6', live('t6', 't5')); },
+    'live terminals that are each other\'s parent': f => { f.records.set('t5', live('t5', 't6')); f.records.set('t6', live('t6', 't5')); },
+    'target whose own parent was removed': f => { f.records.get('t2').parent = 't4'; },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    const f = await fixture(t);
+    arrange(f);
+    await assert.rejects(f.c.close(f.identity, 'worker', f.guard, f.commit), undefined, name);
+    assert.equal(f.committed, false, name);
+    assert.equal(methods(f).some(m => m === 'terminal.kill' || m === 'doc.set'), false, name);
+  }
+});
 test('lost stop response remains uncertain and never permits replay', async t => {
   const f = await fixture(t);
   f.after = method => { if (method === 'terminal.kill') throw new Error('lost response'); };
