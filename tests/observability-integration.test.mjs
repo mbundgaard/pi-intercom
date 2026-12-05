@@ -50,12 +50,12 @@ async function records(root) {
 test('real runtime telemetry correlates HTTP receipt/submission without persisting task bodies, errors or completion', async t => {
   const f = await fixture(t), c = await f.start('coordinator'), w = await f.start('worker');
   await f.configure(c, w);
-  await c.runtime.tool('send', { to: 'Worker', message: BODY });
+  await c.runtime.tool('send', { to: 'Worker', subject: 'Test subject', message: BODY });
   assert.match(w.messages.at(-1).text, new RegExp(BODY));
   w.runtime.recordObservation('host.activity', { outcome: 'started', busy: true, body: BODY, token: CREDENTIAL });
   w.runtime.recordObservation('host.activity', { outcome: 'settled', busy: false });
   w.host.deliver = () => { throw new Error(CREDENTIAL); };
-  await assert.rejects(c.runtime.tool('send', { to: 'Worker', message: BODY }), new RegExp(CREDENTIAL));
+  await assert.rejects(c.runtime.tool('send', { to: 'Worker', subject: 'Test subject', message: BODY }), new RegExp(CREDENTIAL));
   // Unknown status is evidence only, never a registration/config entry.
   await c.runtime.receive({ version: 1, kind: 'status', from: 'removed-worker', to: 'coordinator', payload: { port: 49990, busy: true } });
   assert.equal((await c.runtime.store.read()).agents.length, 2);
@@ -83,7 +83,7 @@ test('logger failures cannot break registration, explicit work, or runtime teard
   }
   const f = await fixture(t, (root, id) => new BrokenObserver(root, id));
   const c = await f.start('coordinator'), w = await f.start('worker'); await f.configure(c, w);
-  await c.runtime.tool('send', { to: 'Worker', message: BODY });
+  await c.runtime.tool('send', { to: 'Worker', subject: 'Test subject', message: BODY });
   assert.match(w.messages.at(-1).text, new RegExp(BODY));
   await f.finish();
   assert.equal(c.runtime.endpoint, undefined); assert.equal(w.runtime.endpoint, undefined);
@@ -99,7 +99,7 @@ test('blocked observer has bounded queue and cannot delay communication or excee
     const c = await f.start('coordinator'), w = await f.start('worker');
     await f.configure(c, w);
     for (let i = 0; i < 50; i++) w.runtime.recordObservation('host.activity', { outcome: 'snapshot', busy: true });
-    await c.runtime.tool('send', { to: 'Worker', message: BODY });
+    await c.runtime.tool('send', { to: 'Worker', subject: 'Test subject', message: BODY });
     assert.match(w.messages.at(-1).text, new RegExp(BODY));
     assert.ok(f.observers.some(observer => observer.dropped > 0));
     let timer;

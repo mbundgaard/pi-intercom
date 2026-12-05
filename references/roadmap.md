@@ -52,6 +52,8 @@ Original scope: decide whether to remove the browser dashboard entirely or make 
 
 **0.4.1 progress:** keyboard selection, roster scrolling and worker details are implemented. `intercom_report_work` now stores one explicitly worker-authored blocked/needs-decision/ready-for-review report (or clear tombstone), notifies the coordinator, and displays it separately from host activity. Reports do not imply acceptance or completion. Read-only `intercom_worker_status` exposes shared observation/report data as bounded JSON without chat coupling. Assignment-threaded reports, coordinator decision history and verified worker-pane navigation remain potential follow-ups.
 
+**After 0.13.0:** at the user's request the panel is a plain, non-interactive list (Worker, Connection, Activity, Direction, Summary). Selection, scrolling and the details view were removed; each message and report now carries a short public `subject`, and the panel shows the last one per worker with reports prefixed by their status. Details remain available through `intercom_worker_status`.
+
 Once assignment and report data exist, show pending decisions, blockers and review-needed work—not just host activity. Consider worker selection, keyboard navigation, and opening the correct worker pane. Preserve concise default views, terminal accessibility, reliable identity targeting, and explicit user intent for any controls.
 
 ### 10. Integration and transport choices

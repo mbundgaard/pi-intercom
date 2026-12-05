@@ -12,6 +12,7 @@ import { ConfigStore } from '../dist/config.js';
 import { Intercom } from '../dist/runtime.js';
 import { listen, send } from '../dist/transport.js';
 import { readObservationSnapshot } from '../dist/snapshot.js';
+import { SUBJECT_MAX } from '../dist/subject.js';
 
 // These exercise the Windows/Linux adapter, but never construct a Pi host or launch a process.
 async function adapter(t, { repository = true } = {}) {
@@ -161,7 +162,7 @@ test('empty roster skips monitor; first registered worker requests it without pr
   assert.equal(a.notices.some(n => /monitor|Herdr/i.test(n.text)), false);
   await a.invoke('configure_worker', {...workspaceFields,sessionId:'saved-worker',name:'Builder',description:'Saved worker',port:12346,projectDirectory:'.'});
   assert.ok(a.notices.some(n => /not inside Herdr/.test(n.text)));
-  await a.invoke('send', {to:'Coordinator',message:'Messaging works without monitor'});
+  await a.invoke('send', {to:'Coordinator',subject: 'Test subject', message:'Messaging works without monitor'});
   assert.equal(a.messages.length, 1);
   const count = a.notices.filter(n => /monitor|Herdr/i.test(n.text)).length;
   a.setId('monitor-replacement-worker'); await a.start();
@@ -375,6 +376,19 @@ test('single extension registers all agreed tools without starting resources in 
   assert.deepEqual([...configure.parameters.required].sort(), ['description', 'name', 'port', 'projectDirectory', 'sessionId']);
   for (const field of ['worktree', 'branch']) assert.equal(configure.parameters.properties[field].minLength, 1);
   assert.match(configure.description, /Keep name short, ideally one word/);
+  const sendTool = tools.get('intercom_send'), reportTool = tools.get('intercom_report_work');
+  assert.deepEqual([...sendTool.parameters.required].sort(), ['message', 'subject', 'to']);
+  assert.deepEqual([...reportTool.parameters.required], ['status']); // clear has no subject or summary.
+  for (const tool of [sendTool, reportTool]) {
+    assert.equal(tool.parameters.properties.subject.type, 'string');
+    assert.equal(tool.parameters.properties.subject.maxLength, SUBJECT_MAX);
+    assert.match(tool.description, /subject is required/);
+    assert.ok(tool.description.includes(`one line of public, non-secret text (at most ${SUBJECT_MAX} characters)`));
+    assert.match(tool.description, /for a person glancing at a status list, for example "/);
+    assert.match(tool.description, /shown in the status monitor and saved in local logs; it is NOT /);
+  }
+  assert.equal(sendTool.parameters.properties.message.maxLength, 48000);
+  assert.equal(reportTool.parameters.properties.summary.maxLength, 2000);
   assert.match(tools.get('intercom_stop_worker').description, /disabled/);
   assert.match(tools.get('intercom_reload_worker').description, /NOT Pi extension reload/);
   assert.equal(tools.has('intercom_stop_reminders'), false); // No timed context injection.
@@ -455,10 +469,10 @@ test('adapter startup is passive, adds responsibility, routes idle/steering and 
   assert.match(prompt.systemPrompt, /Identity: Coordinator \(adapter-coordinator\)/);
   assert.match(prompt.systemPrompt, /Responsibility is not a work assignment/);
   const store = new ConfigStore(a.root), old = (await store.read()).agents[0];
-  await a.invoke('send', { to: 'Coordinator', message: 'Idle message' });
+  await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: 'Idle message' });
   assert.deepEqual(a.messages.at(-1).options, { deliverAs: 'steer' });
   a.setIdle(false);
-  await a.invoke('send', { to: 'Coordinator', message: 'Busy message' });
+  await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: 'Busy message' });
   assert.deepEqual(a.messages.at(-1).options, { deliverAs: 'steer' });
   // A replaced session must not inherit the old coordinator role or listener.
   a.setId('replacement-worker');
@@ -505,12 +519,12 @@ test('adapter always supplies steering: installed host keeps idle normal and han
       return accept.call(host, { streamingBehavior: options?.deliverAs }, content);
     }).then(value => ({ value }), error => ({ error })));
   });
-  await a.invoke('send', { to: 'Coordinator', message: 'Idle normal prompt' });
+  await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: 'Idle normal prompt' });
   assert.deepEqual(await submissions[0], { value: 'normal idle prompt continues' });
   assert.equal(queued.length, 0, 'explicit steering does not queue when host is idle');
   // ctx.isIdle remains true: the runtime snapshot is deliberately stale.
   busyAtAcceptance = true;
-  await a.invoke('send', { to: 'Coordinator', message: 'Race-safe incoming prompt' });
+  await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: 'Race-safe incoming prompt' });
   assert.equal((await submissions[1]).error, undefined);
   assert.equal(queued.length, 1); assert.match(queued[0], /Race-safe incoming prompt/);
 });
@@ -583,7 +597,7 @@ test('failed legacy metadata migration leaves messaging usable', supportedHost, 
   try { await a.start(); } finally { ConfigStore.prototype.update = originalUpdate; }
   assert.ok(a.notices.some(notice => ['warning', 'error'].includes(notice.level) && /legacy|migration|metadata/i.test(notice.text)));
   assert.equal(JSON.parse(await readFile(store.file, 'utf8')).agents[0].dashboardPort, 34568);
-  await a.invoke('send', { to: 'Coordinator', message: 'Messaging survives migration failure' });
+  await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: 'Messaging survives migration failure' });
   assert.equal(a.messages.length, 1);
 });
 
@@ -596,7 +610,7 @@ test('coordinator startup removes legacy dashboardPort without exposing a browse
   assert.equal(JSON.parse(await readFile(store.file, 'utf8')).agents[0].dashboardPort, undefined);
   const list = JSON.parse((await a.invoke('list')).content[0].text);
   assert.equal(list.dashboardUrl, undefined);
-  await a.invoke('send', { to: 'Coordinator', message: 'Messaging survives browser retirement' });
+  await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: 'Messaging survives browser retirement' });
   assert.equal(a.messages.length, 1);
 });
 
@@ -666,7 +680,7 @@ test('coordinator startup does not attempt name synchronization; malformed confi
   assert.deepEqual(a.names, []);
   assert.equal(a.messages.length, 0);
   await a.invoke('list');
-  await a.invoke('send', { to: 'Coordinator', message: 'Endpoint retained' });
+  await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: 'Endpoint retained' });
   assert.equal(a.messages.length, 1);
   await a.events.get('session_shutdown')();
   const store = new ConfigStore(a.root); await writeFile(store.file, '{broken');

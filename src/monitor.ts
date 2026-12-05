@@ -4,7 +4,8 @@ import { pathToFileURL } from 'node:url';
 import { Key, matchesKey, ProcessTerminal, TuiAltScreen, type Component, type TUI } from 'pi-intercom-tui';
 import { readObservationSnapshot, type ObservationSnapshot } from './snapshot.js';
 import { renderMonitor } from './monitor-view.js';
-import { probeWorkers, sortWorkersByConnection, type WorkerConnection } from './connections.js';
+import { probeWorkers, type WorkerConnection } from './connections.js';
+import type { WorkerMessage } from './subject.js';
 
 export function parseMonitorRoot(args: string[]): string {
   if (args.length !== 2 || args[0] !== '--root' || !path.isAbsolute(args[1])) {
@@ -27,24 +28,16 @@ export interface MonitorOptions {
   schedule?: (callback: () => void, delayMs: number) => () => void;
 }
 
-/** Read-only snapshots and bounded health checks. Closing never awaits pending IO. */
+/** Read-only snapshots and bounded health checks. Quitting is the only input. Closing never awaits pending IO. */
 export function createMonitor(root: string, options: MonitorOptions): Component & { start(): void; close(): void } {
   let snapshot: ObservationSnapshot | undefined;
-  let selectedIndex = -1;
-  let selectedSessionId: string | undefined;
-  let details = false;
   const now = options.now ?? Date.now;
-  const workers = (at = now()) => sortWorkersByConnection(snapshot?.config?.agents.filter(agent => !agent.coordinator) ?? [], snapshot?.connections, at);
   const probe = options.probe ?? (options.read ? undefined : probeWorkers);
   const abort = new AbortController();
   let connections: WorkerConnection[] = [];
   let connectionPorts = new Map<string, number>();
   let probeStart = 0;
-  const selection = (at = now()) => {
-    const roster = workers(at);
-    const index = roster.findIndex(worker => worker.sessionId === selectedSessionId);
-    return { roster, index: index >= 0 ? index : selectedIndex };
-  };
+  let messages = new Map<string, WorkerMessage>();
   const requestRender = () => { try { options.requestRender(); } catch { /* UI shutdown is independent of reading. */ } };
   let closed = false, started = false;
   let cancel: (() => void) | undefined;
@@ -84,15 +77,19 @@ export function createMonitor(root: string, options: MonitorOptions): Component 
       probeStart = start + Math.max(1, checked.filter(connection => connection.reason !== 'not_checked').length);
       next = { ...next, connections };
     }
-    snapshot = next;
-    // Preserve identity through reordering, and retain it across transient read failures.
-    if (snapshot?.config) {
-      const roster = workers();
-      const previous = roster.findIndex(agent => agent.sessionId === selectedSessionId);
-      selectedIndex = roster.length ? (previous >= 0 ? previous : Math.max(0, Math.min(selectedIndex, roster.length - 1))) : -1;
-      selectedSessionId = roster[selectedIndex]?.sessionId;
-      if (selectedIndex < 0) details = false;
+    if (next?.config) {
+      // Logs are read as bounded tails, so a delivery record can scroll out of its
+      // sender's tail. Keep the newest message seen for each worker still configured.
+      const kept = new Map<string, WorkerMessage>();
+      for (const worker of next.config.agents) {
+        const previous = messages.get(worker.sessionId), current = next.messages?.find(message => message.sessionId === worker.sessionId);
+        const newest = current && (!previous || current.timestamp >= previous.timestamp) ? current : previous;
+        if (newest) kept.set(worker.sessionId, newest);
+      }
+      messages = kept;
+      next = { ...next, messages: [...kept.values()] };
     }
+    snapshot = next;
     requestRender();
     if (!closed) cancel = schedule(() => { cancel = undefined; void refresh(); }, interval);
   }
@@ -109,30 +106,13 @@ export function createMonitor(root: string, options: MonitorOptions): Component 
     render(width) {
       const height = Math.max(0, Math.floor(options.rows()));
       if (width <= 0 || !height) return [];
-      const at = now();
-      const view = { selectedIndex: snapshot?.config ? selection(at).index : -1, details: !!snapshot?.config && details };
-      try { return renderMonitor(snapshot, width, height, at, options.color, view); }
-      catch { return renderMonitor(undefined, width, height, Date.now(), options.color, { selectedIndex: -1, details: false }); }
+      try { return renderMonitor(snapshot, width, height, now(), options.color); }
+      catch { return renderMonitor(undefined, width, height, Date.now(), options.color); }
     },
     handleInput(data) {
       if (closed) return;
-      if (matchesKey(data, Key.escape) && details) {
-        details = false; requestRender(); return;
-      }
-      if (matchesKey(data, 'q') || matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl('c'))) {
-        close(); options.onQuit(); return;
-      }
-      const { roster, index } = selection();
-      selectedIndex = index;
-      if (!roster.length) return;
-      if (matchesKey(data, Key.up) || matchesKey(data, Key.down)) {
-        const next = Math.max(0, Math.min(roster.length - 1, selectedIndex + (matchesKey(data, Key.up) ? -1 : 1)));
-        if (next !== selectedIndex) {
-          selectedIndex = next; selectedSessionId = roster[next].sessionId; requestRender();
-        }
-      } else if (matchesKey(data, Key.enter)) {
-        details = !details; requestRender();
-      }
+      // Raw mode delivers Ctrl+C as input rather than a signal.
+      if (matchesKey(data, 'q') || matchesKey(data, Key.ctrl('c'))) { close(); options.onQuit(); }
     },
   };
 }

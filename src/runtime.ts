@@ -11,6 +11,13 @@ import { probeWorker, probeWorkers } from './connections.js';
 import { HandoffWorkflow, HANDOFF_KINDS, fencedClose, type CloseProvider, type HandoffKind } from './handoff.js';
 
 import { detectWorkspaceMode, sameResponsibility, validateWorkerWorkspace, type WorkerWorkspace } from './workspace.js';
+import { SUBJECT_MAX, validSubject } from './subject.js';
+
+/** Monitor-only text: recorded with the delivery receipt, never sent to the recipient. */
+function subjectText(value: unknown): string {
+  if (!validSubject(value)) fail(`subject is required: one line of public text saying what this is about, 1–${SUBJECT_MAX} characters, no control characters`);
+  return value.trim();
+}
 
 export const UNSUPPORTED_CANCELLATION = 'Unsupported Pi host: stop_worker and legacy graceful-close control are disabled. Pi 0.84.4 extension abort does not cancel retry backoff/continuations; graceful shutdown cannot guarantee no queued work restarts. No cancellation or shutdown was performed. close_worker uses a separate supported-provider owned-pane closure contract, not graceful cancellation. See references/implementation-blocker.md. A verified supported host API is required for graceful cancellation (no version-only override).';
 export interface Host {
@@ -358,7 +365,7 @@ export class Intercom {
       throw error;
     }
   }
-  async transmit(to: string, kind: Kind, payload: Record<string, unknown> = {}): Promise<void> {
+  async transmit(to: string, kind: Kind, payload: Record<string, unknown> = {}, shown: Pick<EventMetadata, 'subject' | 'reportStatus'> = {}): Promise<void> {
     const record = this.captureObserver();
     const assertValid = this.validity();
     const { id, config } = await this.state();
@@ -369,7 +376,7 @@ export class Intercom {
     record('transport.send', { ...metadata, outcome: 'attempted' });
     try {
       await (this.options.send ?? send)(target.port, { version: 1, from: id, to: target.sessionId, kind, payload, correlationId });
-      record('transport.receipt', { ...metadata, outcome: 'http_receipt' });
+      record('transport.receipt', { ...metadata, ...shown, outcome: 'http_receipt' });
     } catch (error) {
       record('transport.failed', { ...metadata, outcome: 'failed', errorCode: observationError(error) });
       throw error;
@@ -542,7 +549,9 @@ export class Intercom {
     if (operation === 'report_work') {
       if (!me || me.coordinator || (!this.responsibility && !(this.workspaceIssue && args.status === 'blocked'))) fail('report_work requires a configured, responsibility-loaded worker (or blocked configuration report)');
       const payload = reportPayload(args);
-      await this.transmit(coordinator(config).name, 'report', payload);
+      if (payload.status === 'clear' && (args.subject ?? '') !== '') fail('clear takes no subject');
+      const subject = payload.status === 'clear' ? undefined : subjectText(args.subject);
+      await this.transmit(coordinator(config).name, 'report', payload, { subject, reportStatus: payload.status });
       if (payload.status !== 'clear') this.owesCoordinator = false;
       return { accepted: true, coordinatorEvaluation: 'not awaited' };
     }
@@ -551,8 +560,9 @@ export class Intercom {
       const recipient = named(config, args.to as string);
       if (!this.responsibility && !(this.workspaceIssue && recipient.coordinator)) fail('anonymous/unloaded worker cannot send agent messages (permissions TODO)');
       text(args.message, 'message', 48000);
+      const subject = subjectText(args.subject);
       if (this.handoff?.workerClosing || fencedClose(me.closeJob) || this.handoff?.isClosing(recipient.sessionId) || fencedClose(recipient.closeJob)) fail('worker close is active or uncertain; new Intercom work is fenced');
-      await this.transmit(args.to as string, 'message', { message: args.message });
+      await this.transmit(args.to as string, 'message', { message: args.message }, { subject });
       if (recipient.coordinator) this.owesCoordinator = false;
       return { accepted: true, completion: 'not awaited' };
     }

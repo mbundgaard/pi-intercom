@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { ActivityPhase, ActivityDetail } from './activity.js';
+import { validSubject } from './subject.js';
 import { randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, opendir, rename, stat, unlink } from 'node:fs/promises';
 
@@ -11,6 +12,7 @@ export type EventType = typeof EVENT_TYPES[number];
 const OUTCOMES = ['attempted', 'returned', 'failed', 'http_receipt', 'handler_failed', 'started', 'settled', 'snapshot', 'ended', 'written', 'removed', 'ready'] as const;
 const ERROR_CODES = ['operation_failed', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EADDRINUSE', 'EACCES', 'EPERM', 'ENOENT', 'ENOSPC'] as const;
 const KINDS = ['message', 'report', 'registration', 'status', 'idle', 'request_status', 'reload', 'stop', 'close', 'close_prepare', 'close_identity', 'close_request', 'handoff_report', 'close_ready', 'close_commit'] as const;
+const REPORT_STATUSES = ['blocked', 'needs_decision', 'ready_for_review', 'clear'] as const;
 const OPERATIONS = ['configure_worker', 'set_multiplexer', 'remove_worker', 'create_worker', 'resume_worker', 'port_update', 'initialize'] as const;
 export interface EventMetadata {
   peerSessionId?: string;
@@ -25,6 +27,10 @@ export interface EventMetadata {
   outcome?: typeof OUTCOMES[number];
   errorCode?: typeof ERROR_CODES[number];
   operation?: typeof OPERATIONS[number];
+  /** Delivered-message receipts only: the sender's public one-line subject. Never a body or summary. */
+  subject?: string;
+  /** Delivered-report receipts only. */
+  reportStatus?: typeof REPORT_STATUSES[number];
 }
 export interface Observation extends EventMetadata {
   version: 1;
@@ -59,6 +65,10 @@ export function sanitizeObservation(value: unknown): Observation | undefined {
   if (includes(OUTCOMES, v.outcome)) result.outcome = v.outcome;
   if (includes(ERROR_CODES, v.errorCode)) result.errorCode = v.errorCode;
   if (includes(OPERATIONS, v.operation)) result.operation = v.operation;
+  if (v.event === 'transport.receipt') {
+    if (validSubject(v.subject)) result.subject = v.subject;
+    if (includes(REPORT_STATUSES, v.reportStatus)) result.reportStatus = v.reportStatus;
+  }
   return result;
 }
 /** Never inspect error.message/stack, response bodies, paths, or arbitrary error codes. */

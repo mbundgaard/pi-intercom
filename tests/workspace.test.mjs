@@ -7,6 +7,7 @@ import { ConfigStore, requireWorkspace, validateConfig } from '../dist/config.js
 import { detectWorkspaceMode, validateWorkerWorkspace } from '../dist/workspace.js';
 import { Intercom } from '../dist/runtime.js';
 import { renderMonitor } from '../dist/monitor-view.js';
+import { workerStatusPage } from '../dist/worker-status.js';
 import { createGitWorkspace, workspaceFields, git } from './workspace-fixture.mjs';
 
 async function repository(t) {
@@ -147,13 +148,13 @@ test('legacy workers remain readable, get migration instructions, and cannot rel
   await assert.rejects(f.c.tool('reload_worker', { to: 'Builder' }), /requires worktree and branch/);
   await assert.rejects(f.c.tool('resume_worker', { to: 'Builder', confirmClosed: true }), /requires worktree and branch/);
   assert.match(await f.w.beforeRunInstructions(), /NOT READY/);
-  await f.w.tool('report_work', { status: 'blocked', summary: 'My workspace configuration is incomplete.' });
-  await assert.rejects(f.c.tool('send', { to: 'Builder', message: 'Premature assignment' }), /load responsibility/);
+  await f.w.tool('report_work', { status: 'blocked', subject: 'Test subject', summary: 'My workspace configuration is incomplete.' });
+  await assert.rejects(f.c.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Premature assignment' }), /load responsibility/);
   assert.equal(f.launches.length, 0);
   await f.configure();
   assert.doesNotMatch(await f.c.beforeRunInstructions(), /Workers with incomplete configuration/);
   assert.match(await f.w.beforeRunInstructions(), /Identity: Builder/);
-  await f.c.tool('send', { to: 'Builder', message: 'Explicit assignment' });
+  await f.c.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Explicit assignment' });
   assert.match(f.messages.at(-1).text, /Explicit assignment/);
 });
 
@@ -162,8 +163,8 @@ test('a failed per-run check discards readiness, permits reporting, and requires
   await git(f.worktree, 'checkout', '-b', 'work/unexpected');
   assert.match(await f.w.beforeRunInstructions(), /NOT READY.*configured branch/);
   assert.equal(f.w.responsibility, undefined);
-  await f.w.tool('send', { to: 'Coordinator', message: 'Workspace branch mismatch; waiting.' });
-  await assert.rejects(f.w.tool('report_work', { status: 'ready_for_review', summary: 'Not allowed' }), /configured/);
+  await f.w.tool('send', { to: 'Coordinator', subject: 'Test subject', message: 'Workspace branch mismatch; waiting.' });
+  await assert.rejects(f.w.tool('report_work', { status: 'ready_for_review', subject: 'Test subject', summary: 'Not allowed' }), /configured/);
   await git(f.worktree, 'checkout', workspaceFields.branch);
   assert.match(await f.w.beforeRunInstructions(), /NOT READY/);
   await f.c.tool('reload_worker', { to: 'Builder' });
@@ -211,15 +212,17 @@ test('configuration changes during validation do not apply a mixed snapshot', as
   assert.equal(f.w.responsibility, undefined);
 });
 
-test('monitor details show both workspace fields, including clear legacy migration markers', () => {
+test('JSON status, not the monitor panel, shows workspace fields and legacy migration markers', () => {
   const worker = { sessionId: 'w', name: 'Builder', description: 'Review', coordinator: false, ...workspaceFields };
   const snapshot = { version: 1, generatedAt: new Date().toISOString(), staleAfterMs: 60000, config: { multiplexer: 'herdr', agents: [worker] }, events: [], errors: [], truncated: false };
-  let output = renderMonitor(snapshot, 120, 24, Date.now(), false, { selectedIndex: 0, details: true }).join('\n');
-  assert.match(output, /Worktree: \.worker/); assert.match(output, /Branch: work\/test/);
+  assert.doesNotMatch(renderMonitor(snapshot, 120, 24).join('\n'), /\.worker|work\/test|Worktree|Branch/);
+  let [status] = workerStatusPage(snapshot).workers;
+  assert.equal(status.worktree, '.worker'); assert.equal(status.branch, 'work/test');
+  assert.match(status.configuration, /^configured/);
   delete worker.worktree; delete worker.branch;
-  output = renderMonitor(snapshot, 120, 24, Date.now(), false, { selectedIndex: 0, details: true }).join('\n');
-  assert.match(output, /Worktree: Missing — reconfigure worker/);
-  assert.match(output, /Branch: Missing — reconfigure worker/);
+  [status] = workerStatusPage(snapshot).workers;
+  assert.equal(status.worktree, null); assert.equal(status.branch, null);
+  assert.equal(status.configuration, 'reconfiguration_required');
 });
 
 test('mode detection reads only the filesystem: repository root, nested folder, .git file, and no repository', async t => {
@@ -332,9 +335,9 @@ test('shared-folder mode: a folder outside any repository configures, reloads, r
   assert.match(coordinator, /Workspace mode: shared-folder\./);
   assert.doesNotMatch(coordinator, /incomplete configuration/);
 
-  await f.c.tool('send', { to: 'Builder', message: 'Change only notes.txt' });
+  await f.c.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Change only notes.txt' });
   assert.match(f.messages.at(-1).text, /Change only notes\.txt/);
-  await f.w.tool('report_work', { status: 'ready_for_review', summary: 'Changed notes.txt' });
+  await f.w.tool('report_work', { status: 'ready_for_review', subject: 'Test subject', summary: 'Changed notes.txt' });
   await f.w.report();
   const report = JSON.parse(f.messages.at(-1).text.split('\n')[1]);
   assert.equal(report.workspaceState, 'loaded');
@@ -371,7 +374,7 @@ test('shared-folder mode: a leftover worktree or branch is not ready until recon
   await f.w.report();
   assert.match(f.messages.at(-1).text, /"workspaceState":"not_ready"/);
   assert.equal((await f.c.tool('worker_status', { name: 'Builder' })).workers[0].configuration, 'reconfiguration_required');
-  await assert.rejects(f.c.tool('send', { to: 'Builder', message: 'Premature assignment' }), /load responsibility/);
+  await assert.rejects(f.c.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Premature assignment' }), /load responsibility/);
   await f.configure();
   assert.match(await f.w.beforeRunInstructions(), /you work directly in the project folder/);
   assert.equal((await f.c.tool('worker_status', { name: 'Builder' })).workers[0].configuration, 'configured (not proof of loaded configuration)');

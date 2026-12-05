@@ -6,6 +6,7 @@ import { readWorkerReports, type WorkerReport } from './reports.js';
 import type { WorkerConnection } from './connections.js';
 import { validateHandoff, validateCloseJob, type Handoff, type CloseJob } from './handoff.js';
 import { LOG_DIRECTORY, LOG_FILE_PATTERN, sanitizeObservation, type Observation } from './observability.js';
+import { lastMessages, type WorkerMessage } from './subject.js';
 
 const CONFIG_BYTES = 1024 * 1024, TAIL_BYTES = 128 * 1024, TOTAL_BYTES = 2 * 1024 * 1024;
 const MAX_FILES = 32, MAX_ENTRIES = 512, MAX_EVENTS = 500, MAX_AGENTS = 256;
@@ -16,6 +17,8 @@ export interface ObservationSnapshot {
   config: Pick<Config, 'multiplexer' | 'agents'> | null;
   events: Observation[];
   reports?: WorkerReport[];
+  /** Newest delivered message per worker, taken from every record read, before `events` is cut. */
+  messages?: WorkerMessage[];
   /** Ephemeral explicit health checks; never persisted or inferred from activity logs. */
   connections?: WorkerConnection[];
   truncated: boolean;
@@ -123,6 +126,7 @@ export async function readObservationSnapshot(root: string): Promise<Observation
       } catch { if (!result.errors.includes('log_read_failed')) result.errors.push('log_read_failed'); }
     }
     result.events.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    result.messages = lastMessages(result.events, result.config?.agents.filter(agent => !agent.coordinator).map(agent => agent.sessionId) ?? []);
     if (result.events.length > MAX_EVENTS) { result.events = result.events.slice(-MAX_EVENTS); result.truncated = true; }
   } catch { result.errors.push('logs_unavailable'); }
   result.reports = result.config

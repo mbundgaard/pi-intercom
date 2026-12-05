@@ -60,20 +60,20 @@ test('real HTTP runtime registration, passive configure/reload, peer delivery an
     projectDirectory: '.', description: 'Alpha assigned remit' });
   assert.equal(a.runtime.responsibility, undefined);
   assert.equal(a.messages.length, 0);
-  await assert.rejects(c.runtime.tool('send', { to: 'Alpha', message: 'Not loaded yet' }), /responsibility/);
+  await assert.rejects(c.runtime.tool('send', { to: 'Alpha', subject: 'Test subject', message: 'Not loaded yet' }), /responsibility/);
   await c.runtime.tool('reload_worker', { to: 'aLPHA' });
   assert.equal(a.runtime.responsibility.description, 'Alpha assigned remit');
   assert.deepEqual(a.names, ['Alpha']);
   assert.equal(a.messages.length, 0);
-  await a.runtime.tool('send', { to: 'Coordinator', message: 'Reserved coordinator routing still works' });
+  await a.runtime.tool('send', { to: 'Coordinator', subject: 'Test subject', message: 'Reserved coordinator routing still works' });
   assert.match(c.messages.at(-1).text, /Reserved coordinator routing still works/);
   assert.equal(existingTitle, 'User project session');
-  await c.runtime.tool('send', { to: 'Alpha', message: 'Explicit assignment' });
+  await c.runtime.tool('send', { to: 'Alpha', subject: 'Test subject', message: 'Explicit assignment' });
   assert.match(a.messages.at(-1).text, /Explicit assignment/);
   assert.equal(a.messages.at(-1).busy, false);
   const b = await f.start('worker-b'); await f.configure(c, b, 'worker-b', 'Beta');
   a.host.busy = () => true;
-  await b.runtime.tool('send', { to: 'Alpha', message: 'Peer findings' });
+  await b.runtime.tool('send', { to: 'Alpha', subject: 'Test subject', message: 'Peer findings' });
   assert.match(a.messages.at(-1).text, /from Beta \(worker-b\)/);
   assert.equal(a.messages.at(-1).busy, true);
   const beforeWorker = a.messages.length, beforeCoordinator = c.messages.length;
@@ -102,7 +102,7 @@ test('real HTTP runtime reuses saved port and reports occupied-port fallback wit
   assert.notEqual(fallback.runtime.endpoint.port, saved);
   assert.equal((await c.runtime.store.read()).agents.find(a => a.sessionId === 'worker-a').port, fallback.runtime.endpoint.port);
   assert.equal(fallback.messages.length, 0);
-  await c.runtime.tool('send', { to: 'Alpha', message: 'Use refreshed endpoint' });
+  await c.runtime.tool('send', { to: 'Alpha', subject: 'Test subject', message: 'Use refreshed endpoint' });
   assert.match(fallback.messages.at(-1).text, /Use refreshed endpoint/);
 });
 
@@ -134,7 +134,7 @@ test('real HTTP coordinator loss leaves workers reachable for peer communication
   await f.configure(c, a, 'worker-a', 'Alpha'); await f.configure(c, b, 'worker-b', 'Beta');
   await c.runtime.close();
   await assert.rejects(a.runtime.report(), /ECONNREFUSED/);
-  await b.runtime.tool('send', { to: 'Alpha', message: 'Continue assigned peer work' });
+  await b.runtime.tool('send', { to: 'Alpha', subject: 'Test subject', message: 'Continue assigned peer work' });
   assert.match(a.messages.at(-1).text, /Continue assigned peer work/);
   assert.ok(a.runtime.endpoint);
 });

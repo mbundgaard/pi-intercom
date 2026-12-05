@@ -124,7 +124,7 @@ Every invocation reads the current Pi session ID and shared config, determines r
 | `intercom_create_worker` | Coordinator | `projectDirectory?` (default `.`) | Launch new anonymous worker with extension loaded; report launch success/failure without awaiting registration |
 | `intercom_configure_worker` | Coordinator | `sessionId`, `port`, `projectDirectory`, `name`, `description` | Write the explicitly supplied worker configuration; no notification |
 | `intercom_reload_worker` | Coordinator | `to` (name) | Send config-read control only |
-| `intercom_send` | Configured, responsibility-loaded sessions | `to` (name), `message` | Deliver agent prompt/steering; return send result, not agent reply |
+| `intercom_send` | Configured, responsibility-loaded sessions | `to` (name), `subject`, `message` | Deliver agent prompt/steering; return send result, not agent reply. `subject` is a short public line recorded locally for the monitor, never delivered |
 | `intercom_list` | Configured sessions | None | Reread config; list names, responsibilities, IDs, roles, ports, without live probing |
 | `intercom_request_status` | Coordinator | `to` (name) | Ask worker extension to send independent runtime status report |
 | `intercom_report_status` | Worker, including anonymous | None | Invoke shared reporting function; reject on coordinator |

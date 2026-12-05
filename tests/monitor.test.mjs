@@ -47,7 +47,6 @@ test('refresh is nonoverlapping, failure degrades and next refresh recovers', as
   assert.match(h.monitor.render(100).join('\n'), /unavailable/);
   resolve(snapshot()); await settle();
   assert.equal(h.pending.size, 1);
-  assert.match(h.monitor.render(140).join('\n'), /\(old\)/);
   assert.match(h.monitor.render(140).join('\n'), /working/);
   h.tick(); assert.equal(calls, 2);
   assert.equal(h.pending.size, 0);
@@ -64,8 +63,8 @@ test('refresh is nonoverlapping, failure degrades and next refresh recovers', as
   f.monitor.close(); assert.equal(f.pending.size, 0);
 });
 
-test('quit keys close immediately while a read is pending, without late renders', async () => {
-  for (const key of ['q', '\x1b', '\x03']) {
+test('q and Ctrl+C quit immediately while a read is pending, without late renders', async () => {
+  for (const key of ['q', '\x03']) {
     let resolve;
     const h = harness(() => new Promise(r => { resolve = r; }));
     h.monitor.start(); h.monitor.handleInput('x'); assert.equal(h.quits, 0);
@@ -77,48 +76,46 @@ test('quit keys close immediately while a read is pending, without late renders'
   }
 });
 
-test('keyboard selects workers, follows identity through reorder and clamps removal', async () => {
-  let s = snapshot();
-  const roster = Array.from({ length: 15 }, (_, i) => ({ sessionId: `worker-${i}`, name: `Worker-${i}`, description: `Responsibility-${i}`, coordinator: false }));
-  s.config.agents = [{ sessionId: 'coordinator', name: 'Main', coordinator: true }, ...roster];
+test('the panel is not interactive: no other key selects, opens details, redraws or quits', async () => {
+  const s = snapshot();
+  s.config.agents.push({ sessionId: 'second', name: 'Second', description: 'Read only', coordinator: false });
   const h = harness(async () => s);
-  const check = (selectedIndex, details = false) => assert.deepEqual(h.monitor.render(140), renderMonitor(s, 140, 8, now, false, { selectedIndex, details }));
-  h.monitor.start(); await settle(); check(0);
-  const renders = h.renders;
-  h.monitor.handleInput('\x1b[A'); check(0); assert.equal(h.renders, renders);
-  for (let i = 0; i < 20; i++) h.monitor.handleInput('\x1b[B');
-  check(14); assert.match(h.monitor.render(140).join('\n'), /Worker-14/);
-  h.monitor.handleInput('\r'); check(14, true);
-  h.monitor.handleInput('\x1b[A'); check(13, true);
-  s = { ...s, config: { ...s.config, agents: [...roster].reverse() } };
-  h.tick(); await settle(); check(1, true);
-  s = { ...s, config: { ...s.config, agents: [roster[0]] } };
-  h.tick(); await settle(); check(0, true);
-  h.monitor.handleInput('\x1b'); check(0); assert.equal(h.quits, 0);
-  h.monitor.handleInput('\r'); check(0, true);
-  h.monitor.handleInput('\r'); check(0);
-  s = { ...s, config: { ...s.config, agents: [] } };
-  h.tick(); await settle(); check(-1);
-  h.monitor.handleInput('\r'); h.monitor.handleInput('\x1b[B'); check(-1);
-  h.monitor.handleInput('\x1b'); assert.equal(h.quits, 1);
+  h.monitor.start(); await settle();
+  const renders = h.renders, before = h.monitor.render(140);
+  assert.deepEqual(before, renderMonitor(s, 140, 8, now, false));
+  for (const key of ['\x1b[A', '\x1b[B', '\r', '\n', ' ', '\x1b', '\t', 'j', 'k', 'Q']) {
+    h.monitor.handleInput(key);
+    assert.deepEqual(h.monitor.render(140), before);
+  }
+  assert.equal(h.renders, renders); assert.equal(h.quits, 0);
+  assert.doesNotMatch(before.join('\n'), /›|quit|Enter|Esc|Responsibility|Read only/);
+  h.monitor.handleInput('q'); assert.equal(h.quits, 1); assert.equal(h.pending.size, 0);
 });
 
-test('transient snapshot failure preserves selected identity and q quits details', async () => {
-  let s = snapshot();
-  s.config.agents.push({ sessionId: 'second', name: 'Second', description: 'Read only', coordinator: false });
-  let fail = false;
+const delivered = (sessionId, subject, elapsed, direction = 'received') => ({ sessionId, direction, peerSessionId: 'c', kind: 'message', subject, timestamp: new Date(now - elapsed).toISOString() });
+test('last message survives bounded log tails and read failures; newer wins and removed workers are forgotten', async () => {
+  let s = { ...snapshot(), messages: [delivered('w', 'First assignment', 9000)] }, fail = false;
   const h = harness(async () => { if (fail) throw new Error('private'); return s; });
+  const row = () => h.monitor.render(140).find(line => line.includes('Worker宽')) ?? '';
   h.monitor.start(); await settle();
-  h.monitor.handleInput('\x1b[B'); h.monitor.handleInput('\r');
+  assert.match(row(), /received\s+First assignment/);
+  // The record scrolled out of the bounded tail: the monitor keeps what it saw.
+  s = { ...s, messages: [] }; h.tick(); await settle();
+  assert.match(row(), /received\s+First assignment/);
+  s = { ...s, messages: undefined }; h.tick(); await settle();
+  assert.match(row(), /received\s+First assignment/);
   fail = true; h.tick(); await settle();
   assert.match(h.monitor.render(140).join('\n'), /unavailable/);
-  fail = false; s = { ...s, config: { ...s.config, agents: [...s.config.agents].reverse() } };
-  h.tick(); await settle();
-  assert.deepEqual(h.monitor.render(140), renderMonitor(s, 140, 8, now, false, { selectedIndex: 0, details: true }));
-  h.monitor.handleInput('q'); assert.equal(h.quits, 1); assert.equal(h.pending.size, 0);
-  const renders = h.renders;
-  h.monitor.handleInput('\x1b[B'); h.monitor.handleInput('\r');
-  assert.equal(h.renders, renders);
+  fail = false; s = { ...s, messages: [delivered('w', 'Ready for review: Done', 4000, 'sent')] }; h.tick(); await settle();
+  assert.match(row(), /sent\s+Ready for review: Done/);
+  // An older record reappearing (for example a rotated file) never replaces a newer one.
+  s = { ...s, messages: [delivered('w', 'First assignment', 9000)] }; h.tick(); await settle();
+  assert.match(row(), /sent\s+Ready for review: Done/);
+  const worker = s.config.agents[0];
+  s = { ...s, messages: [], config: { ...s.config, agents: [] } }; h.tick(); await settle();
+  s = { ...s, config: { ...s.config, agents: [worker] } }; h.tick(); await settle();
+  assert.match(row(), /Worker宽\s+unknown\s+working\s+—\s+—/);
+  h.monitor.close();
 });
 
 test('render honors current height and width on every frame, including tiny panes', async () => {
@@ -156,23 +153,22 @@ test('explicit probes are nonoverlapping and aborted on close without late rende
   resolve([connection('w', 'disconnected')]); await settle();
   assert.equal(h.renders, 0); assert.equal(h.pending.size, 0);
 });
-test('connectivity sorting preserves selected identity in details and when checks expire', async () => {
+test('connectivity sorting puts disconnected workers last until their checks expire', async () => {
   const s = snapshot();
   s.config.agents.push({ sessionId: 'b', name: 'Second', description: 'Second responsibility' });
   let time = now;
   const h = harness(async () => s, { now: () => time });
-  h.setRows(20); h.monitor.start(); await settle(); h.monitor.handleInput('\r');
+  h.setRows(20); h.monitor.start(); await settle();
   s.connections = [connection('w', 'disconnected'), connection('b', 'connected')];
   h.tick(); await settle();
   let lines = h.monitor.render(140);
   assert.ok(lines.findIndex(line => line.includes('Second')) < lines.findIndex(line => line.includes('Worker宽')));
-  assert.match(lines.join('\n'), /› Worker宽.*disconnected/);
-  assert.match(lines.join('\n'), /Responsibility: Review only/);
+  assert.match(lines.join('\n'), /Worker宽\s+disconnected/);
   time += 31000;
   lines = h.monitor.render(140);
-  assert.match(lines.join('\n'), /› Worker宽.*unknown/);
-  h.monitor.handleInput('\x1b[B');
-  assert.match(h.monitor.render(140).join('\n'), /› Second.*unknown/);
+  assert.match(lines.join('\n'), /Worker宽\s+unknown/);
+  assert.match(lines.join('\n'), /Second\s+unknown/);
+  assert.ok(lines.findIndex(line => line.includes('Worker宽')) < lines.findIndex(line => line.includes('Second')));
   h.monitor.close();
 });
 test('rotated bounded probes retain not_checked evidence, then expire it truthfully', async () => {
@@ -193,7 +189,7 @@ test('rotated bounded probes retain not_checked evidence, then expire it truthfu
   assert.match(h.monitor.render(140).join('\n'), /Worker-0\s+unknown/);
   h.monitor.close();
 });
-test('saved endpoint changes and removal invalidate cached checks without losing selection', async () => {
+test('saved endpoint changes and removal invalidate cached checks', async () => {
   let s = snapshot(), calls = 0;
   s.config.agents[0].port = 12000;
   s.config.agents.push({ sessionId: 'b', name: 'Second', port: 12001 });
@@ -204,24 +200,20 @@ test('saved endpoint changes and removal invalidate cached checks without losing
       : connection(worker.sessionId, 'unknown', 'not_checked', null));
   } });
   h.setRows(20); h.monitor.start(); await settle();
-  // Sorted first roster selects Second; explicitly select the disconnected worker.
-  h.monitor.handleInput('\x1b[B'); h.monitor.handleInput('\r');
-  assert.match(h.monitor.render(140).join('\n'), /› Worker宽\s+disconnected/);
+  assert.match(h.monitor.render(140).join('\n'), /Worker宽\s+disconnected/);
   s = { ...s, config: { ...s.config, agents: s.config.agents.map(worker => worker.sessionId === 'w' ? { ...worker, port: 12002 } : worker) } };
   h.tick(); await settle();
-  assert.match(h.monitor.render(140).join('\n'), /› Worker宽\s+unknown/);
-  assert.match(h.monitor.render(140).join('\n'), /Checked: never/);
-  assert.match(h.monitor.render(140).join('\n'), /Responsibility: Review only/);
+  assert.match(h.monitor.render(140).join('\n'), /Worker宽\s+unknown/);
   h.tick(); await settle();
-  assert.match(h.monitor.render(140).join('\n'), /› Worker宽\s+disconnected/);
+  assert.match(h.monitor.render(140).join('\n'), /Worker宽\s+disconnected/);
   const saved = s.config.agents[0];
   s = { ...s, config: { ...s.config, agents: s.config.agents.slice(1) } };
   h.tick(); await settle();
-  assert.match(h.monitor.render(140).join('\n'), /› Second\s+connected/);
+  assert.match(h.monitor.render(140).join('\n'), /Second\s+connected/);
   s = { ...s, config: { ...s.config, agents: [saved, ...s.config.agents] } };
   h.tick(); await settle();
   assert.match(h.monitor.render(140).join('\n'), /Worker宽\s+unknown/);
-  assert.match(h.monitor.render(140).join('\n'), /› Second\s+connected/);
+  assert.match(h.monitor.render(140).join('\n'), /Second\s+connected/);
   h.monitor.close();
 });
 test('not_checked result does not overwrite a prior verified check', async () => {

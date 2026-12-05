@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile, utimes, truncate } from 'node:fs/promises';
 import { LocalObserver, sanitizeObservation, observationError, LOG_DIRECTORY, LOG_FILE_PATTERN, LOG_LIMITS } from '../dist/observability.js';
 import { envelope } from '../dist/transport.js';
+import { SUBJECT_MAX } from '../dist/subject.js';
 import { Intercom } from '../dist/runtime.js';
 import { ConfigStore } from '../dist/config.js';
 
@@ -45,6 +46,29 @@ test('sanitizer projects disk input and refuses unknown events and unbounded ide
   assert.equal(sanitizeObservation({ ...valid, sessionId: 'x'.repeat(257) }), undefined);
   assert.equal(sanitizeObservation({ ...valid, writerId: 'not-a-uuid' }), undefined);
   assert.equal(sanitizeObservation({ ...valid, outcome: 'model_completed', correlationId: 'bad token' }).outcome, undefined);
+});
+test('a subject is the only user-written text allowed, on delivery receipts only, and only as one clean bounded line', async t => {
+  const valid = { version: 1, timestamp: new Date().toISOString(), writerId: randomUUID(), sessionId: 's', event: 'transport.receipt', kind: 'report' };
+  const kept = sanitizeObservation({ ...valid, subject: 'Audit clean, 368 tests pass', reportStatus: 'ready_for_review', summary: 'PRIVATE_SUMMARY', message: 'PRIVATE_BODY' });
+  assert.equal(kept.subject, 'Audit clean, 368 tests pass'); assert.equal(kept.reportStatus, 'ready_for_review');
+  assert.equal(kept.summary, undefined); assert.equal(kept.message, undefined);
+  assert.equal(sanitizeObservation({ ...valid, subject: 'x'.repeat(SUBJECT_MAX) }).subject.length, SUBJECT_MAX);
+  for (const subject of ['x'.repeat(SUBJECT_MAX + 1), '', '   ', 'two\nlines', 'tab\there', 'escape\x1b[2J', 'c1\x9b', 'override\u202e', 7, null, ['x'], { text: 'x' }]) {
+    assert.equal('subject' in sanitizeObservation({ ...valid, subject }), false);
+  }
+  assert.equal('reportStatus' in sanitizeObservation({ ...valid, reportStatus: 'approved' }), false);
+  for (const event of ['transport.send', 'transport.failed', 'transport.received', 'transport.rejected', 'host.submission', 'host.activity', 'runtime.ready', 'status.received']) {
+    const other = sanitizeObservation({ ...valid, event, subject: 'Only receipts', reportStatus: 'blocked' });
+    assert.equal('subject' in other, false); assert.equal('reportStatus' in other, false);
+  }
+  const root = await fixture(t), observer = new LocalObserver(root, 'session-a');
+  observer.record('transport.send', { kind: 'message', subject: 'NOT_ON_ATTEMPTS', outcome: 'attempted' });
+  observer.record('transport.receipt', { kind: 'message', subject: 'Implement shared-folder mode', outcome: 'http_receipt', message: 'PRIVATE_BODY', summary: 'PRIVATE_SUMMARY' });
+  observer.record('transport.receipt', { kind: 'message', subject: 'bad\nPRIVATE_BODY', outcome: 'http_receipt' });
+  await observer.close();
+  const { text } = await contents(root);
+  assert.doesNotMatch(text, /NOT_ON_ATTEMPTS|PRIVATE_BODY|PRIVATE_SUMMARY/);
+  assert.deepEqual(text.split('\n').filter(Boolean).map(line => JSON.parse(line).subject), [undefined, 'Implement shared-folder mode', undefined]);
 });
 test('separate writer files and bounded rotation retain only three files per writer', async t => {
   const root = await fixture(t), first = new LocalObserver(root, 'same-session', { fileBytes: 4096 });

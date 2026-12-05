@@ -9,6 +9,8 @@ import { ConfigStore, validateConfig } from '../dist/config.js';
 import { readWorkerReports } from '../dist/reports.js';
 import { readObservationSnapshot } from '../dist/snapshot.js';
 import { envelope } from '../dist/transport.js';
+import { SUBJECT_MAX } from '../dist/subject.js';
+import { LOG_DIRECTORY } from '../dist/observability.js';
 
 async function setup(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'intercom-integration-'));
@@ -210,7 +212,7 @@ test('anonymous registration explicitly hands ID/port/directory to agent, config
   assert.match(c.messages[0].text, /"projectDirectory":"\."/);
   assert.equal((await c.runtime.store.read()).agents.length, 1);
   await assert.rejects(w.runtime.tool('create_worker', {}), /permission/);
-  await assert.rejects(w.runtime.tool('send', { to: 'Coordinator', message: 'x' }), /anonymous/);
+  await assert.rejects(w.runtime.tool('send', { to: 'Coordinator', subject: 'Test subject', message: 'x' }), /anonymous/);
   await c.runtime.tool('configure_worker', { ...workspaceFields, sessionId: 'w', port: w.runtime.endpoint.port, projectDirectory: '.', name: 'Builder', description: 'Remit' });
   assert.equal(w.runtime.responsibility, undefined); assert.equal(w.messages.length, 0);
   await c.runtime.tool('reload_worker', { to: 'bUILDER' });
@@ -233,7 +235,7 @@ test('work reports persist as public worker-authored state and notify without ap
   const { c, w, root, launches } = await configured(t);
   const before = c.messages.length;
   for (const status of ['blocked', 'needs_decision', 'ready_for_review']) {
-    const result = await w.runtime.tool('report_work', { status, summary: 'Public finding and requested decision' });
+    const result = await w.runtime.tool('report_work', { status, subject: 'Test subject', summary: 'Public finding and requested decision' });
     assert.equal(result.accepted, true);
     const [report] = await readWorkerReports(root, ['w']);
     assert.equal(report.status, status); assert.equal(report.sessionId, 'w');
@@ -246,12 +248,102 @@ test('work reports persist as public worker-authored state and notify without ap
   assert.equal(launches.length, 0);
 });
 const settle = runtime => runtime.workerSettled(new Set());
+test('subject is required on every message and report, one clean bounded line, checked before anything is sent or saved', async t => {
+  const { c, w, wire, root } = await configured(t);
+  const sent = wire.length, delivered = [c.messages.length, w.messages.length];
+  // The limit is one named constant, expected to be tuned: nothing here pins its value.
+  assert.ok(Number.isInteger(SUBJECT_MAX) && SUBJECT_MAX >= 20);
+  const required = new RegExp(`subject is required: one line of public text.*1–${SUBJECT_MAX} characters, no control characters`);
+  const invalid = [undefined, null, 7, ['list'], '', '   ', 'x'.repeat(SUBJECT_MAX + 1), 'two\nlines', 'carriage\rreturn', 'tab\there', 'nul\0', 'bell\x07',
+    'escape\x1b[31m', 'delete\x7f', 'c1\x85', 'override\u202e', 'isolate\u2066', 'separator\u2028'];
+  for (const subject of invalid) {
+    await assert.rejects(c.runtime.tool('send', { to: 'Builder', subject, message: 'Assignment' }), required);
+    await assert.rejects(w.runtime.tool('report_work', { status: 'blocked', subject, summary: 'Public finding' }), /subject is required/);
+  }
+  await assert.rejects(c.runtime.tool('send', { to: 'Builder', message: 'Assignment' }), /subject is required/);
+  for (const status of ['blocked', 'needs_decision', 'ready_for_review']) {
+    await assert.rejects(w.runtime.tool('report_work', { status, summary: 'Public finding' }), /subject is required/);
+  }
+  await assert.rejects(w.runtime.tool('report_work', { status: 'clear', subject: 'Not for clear' }), /clear takes no subject/);
+  assert.equal(wire.length, sent, 'nothing reached the transport');
+  assert.deepEqual([c.messages.length, w.messages.length], delivered);
+  assert.deepEqual(await readWorkerReports(root, ['w']), []);
+  await c.runtime.tool('send', { to: 'Builder', subject: 'é'.repeat(SUBJECT_MAX), message: 'Assignment' });
+  await w.runtime.tool('report_work', { status: 'ready_for_review', subject: 'x', summary: 'Public finding' });
+  await w.runtime.tool('report_work', { status: 'clear' });
+  await w.runtime.tool('report_work', { status: 'clear', subject: '' });
+  assert.equal(wire.length, sent + 4);
+});
+test('subject is monitor-only: absent from the wire, the delivered text, notices and the stored report', async t => {
+  const { c, w, wire, root } = await configured(t);
+  const SUBJECT = 'MONITOR_ONLY_SUBJECT';
+  await c.runtime.tool('send', { to: 'Builder', subject: SUBJECT, message: 'Assignment body' });
+  assert.equal(w.messages.at(-1).text, '[Intercom agent message from Coordinator (c)]\nAssignment body');
+  await w.runtime.tool('send', { to: 'Coordinator', subject: SUBJECT, message: 'Question body' });
+  assert.equal(c.messages.at(-1).text, '[Intercom agent message from Builder (w)]\nQuestion body');
+  await w.runtime.tool('report_work', { status: 'ready_for_review', subject: SUBJECT, summary: 'Public result' });
+  assert.equal(c.messages.at(-1).text, '[Intercom worker report from Builder (w)]\nready_for_review: Public result');
+  assert.deepEqual(wire.slice(-3).map(({ message }) => message.payload), [{ message: 'Assignment body' }, { message: 'Question body' }, { status: 'ready_for_review', summary: 'Public result' }]);
+  const [report] = await readWorkerReports(root, ['w']);
+  assert.deepEqual(Object.keys(report).sort(), ['sessionId', 'status', 'summary', 'updatedAt', 'version']);
+  const status = await c.runtime.tool('worker_status', {});
+  assert.deepEqual(Object.keys(status.workers[0].report).sort(), ['ageSeconds', 'selfReported', 'status', 'summary', 'updatedAt']);
+  assert.doesNotMatch(JSON.stringify([wire, c.messages, w.messages, c.notices, w.notices, report, status]), /MONITOR_ONLY_SUBJECT/);
+});
+test('incoming messages and reports without a subject are still accepted', async t => {
+  const { c, w, root } = await configured(t);
+  await w.runtime.receive(envelope({ version: 1, kind: 'message', from: 'c', to: 'w', payload: { message: 'From an older sender' } }));
+  assert.match(w.messages.at(-1).text, /From an older sender/);
+  await c.runtime.receive(envelope({ version: 1, kind: 'report', from: 'w', to: 'c', payload: { status: 'blocked', summary: 'Older worker report' } }));
+  assert.equal((await readWorkerReports(root, ['w']))[0].summary, 'Older worker report');
+  await c.runtime.receive(envelope({ version: 1, kind: 'idle', from: 'w', to: 'c', payload: {} }));
+  assert.match(c.messages.at(-1).text, /worker idle from Builder/);
+});
+test('delivery receipts record the subject and never a body or summary; the snapshot gives each worker its last message', async t => {
+  const { c, w, start, root } = await configured(t);
+  const tick = () => new Promise(resolve => setTimeout(resolve, 3)); // Distinct millisecond timestamps.
+  const add = async (id, name) => {
+    const worker = await start(id);
+    await c.runtime.tool('configure_worker', { ...workspaceFields, sessionId: id, name, description: 'Remit', port: worker.runtime.endpoint.port, projectDirectory: '.' });
+    await worker.runtime.reload();
+    return worker;
+  };
+  const peer = await add('p', 'Peer'), quiet = await add('q', 'Quiet'), stuck = await add('s', 'Stuck'), deaf = await add('d', 'Deaf'), fresh = await add('f', 'Fresh');
+  const BODY = 'PRIVATE_BODY_NOT_FOR_LOGS', SUMMARY = 'REPORT_SUMMARY_NOT_FOR_LOGS';
+  await c.runtime.tool('send', { to: 'Builder', subject: 'Implement shared-folder mode', message: BODY }); await tick();
+  await w.runtime.tool('send', { to: 'Peer', subject: '  Compare notes on config paths ', message: BODY }); await tick();
+  await c.runtime.tool('send', { to: 'Quiet', subject: 'Audit dependencies', message: BODY }); await tick();
+  await settle(quiet.runtime); await tick();
+  await stuck.runtime.tool('report_work', { status: 'needs_decision', subject: 'Keep or drop the legacy flag?', summary: SUMMARY }); await tick();
+  deaf.host.deliver = () => { throw new Error('rejected'); };
+  await assert.rejects(c.runtime.tool('send', { to: 'Deaf', subject: 'Never delivered', message: BODY }), /rejected/);
+  for (const runtime of [c, w, peer, quiet, stuck, deaf, fresh]) await runtime.runtime.close();
+  const logs = path.join(root, LOG_DIRECTORY);
+  const log = (await Promise.all((await readdir(logs)).map(name => readFile(path.join(logs, name), 'utf8')))).join('');
+  assert.doesNotMatch(log, /PRIVATE_BODY_NOT_FOR_LOGS|REPORT_SUMMARY_NOT_FOR_LOGS|Never delivered/);
+  const records = log.split('\n').filter(Boolean).map(line => JSON.parse(line));
+  assert.ok(records.every(record => record.event === 'transport.receipt' || !('subject' in record || 'reportStatus' in record)), 'only receipts carry a subject');
+  assert.ok(records.every(record => !('message' in record) && !('summary' in record) && !('payload' in record)));
+  assert.deepEqual(records.filter(record => record.subject).map(record => [record.sessionId, record.peerSessionId, record.kind, record.subject, record.reportStatus]), [
+    ['c', 'w', 'message', 'Implement shared-folder mode', undefined], ['c', 'q', 'message', 'Audit dependencies', undefined],
+    ['w', 'p', 'message', 'Compare notes on config paths', undefined], ['s', 'c', 'report', 'Keep or drop the legacy flag?', 'needs_decision'],
+  ].sort((a, b) => records.findIndex(r => r.subject === a[3]) - records.findIndex(r => r.subject === b[3])));
+  const { messages } = await readObservationSnapshot(root);
+  const shown = Object.fromEntries(messages.map(({ sessionId, direction, peerSessionId, kind, subject }) => [sessionId, [direction, peerSessionId, kind, subject]]));
+  assert.deepEqual(shown, {
+    w: ['sent', 'p', 'message', 'Compare notes on config paths'],
+    p: ['received', 'w', 'message', 'Compare notes on config paths'],
+    q: ['sent', 'c', 'idle', 'Turn ended without a report'],
+    s: ['sent', 'c', 'report', 'Needs decision: Keep or drop the legacy flag?'],
+  });
+  assert.ok(messages.every(message => Number.isFinite(Date.parse(message.timestamp))));
+});
 test('a worker that stops without reporting sends exactly one idle notice; nothing is timed', async t => {
   const { c, w } = await configured(t);
   const before = c.messages.length;
   await settle(w.runtime); // No coordinator work outstanding: silence.
   assert.equal(c.messages.length, before);
-  await c.runtime.tool('send', { to: 'Builder', message: 'Please do the thing' });
+  await c.runtime.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Please do the thing' });
   assert.equal(c.messages.length, before); // Delegating pushes nothing to the coordinator.
   await settle(w.runtime);
   assert.equal(c.messages.length, before + 1);
@@ -262,16 +354,16 @@ test('a worker that stops without reporting sends exactly one idle notice; nothi
 test('a report or message to the coordinator replaces the idle notice; clear and peer traffic do not', async t => {
   const { c, w, start } = await configured(t);
   for (const reply of [
-    () => w.runtime.tool('report_work', { status: 'ready_for_review', summary: 'Done; details in notes.md' }),
-    () => w.runtime.tool('send', { to: 'Coordinator', message: 'Question before I continue' }),
+    () => w.runtime.tool('report_work', { status: 'ready_for_review', subject: 'Test subject', summary: 'Done; details in notes.md' }),
+    () => w.runtime.tool('send', { to: 'Coordinator', subject: 'Test subject', message: 'Question before I continue' }),
   ]) {
-    await c.runtime.tool('send', { to: 'Builder', message: 'Assignment' });
+    await c.runtime.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Assignment' });
     await reply();
     const count = c.messages.length;
     await settle(w.runtime);
     assert.equal(c.messages.length, count);
   }
-  await c.runtime.tool('send', { to: 'Builder', message: 'Assignment' });
+  await c.runtime.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Assignment' });
   await w.runtime.tool('report_work', { status: 'clear' });
   const count = c.messages.length;
   await settle(w.runtime);
@@ -280,7 +372,7 @@ test('a report or message to the coordinator replaces the idle notice; clear and
   const peer = await start('p');
   await c.runtime.tool('configure_worker', { ...workspaceFields, sessionId: 'p', name: 'Peer', description: 'Peer remit', port: peer.runtime.endpoint.port, projectDirectory: '.' });
   await peer.runtime.reload();
-  await peer.runtime.tool('send', { to: 'Builder', message: 'Peer findings' });
+  await peer.runtime.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Peer findings' });
   const afterPeer = c.messages.length;
   await settle(w.runtime); await settle(peer.runtime);
   assert.equal(c.messages.length, afterPeer); // Peer messages create no coordinator obligation.
@@ -295,9 +387,9 @@ test('idle notices are accepted only from configured workers by the coordinator'
 test('work reports reject anonymous/unloaded/coordinator senders, worker destinations and bad payloads', async t => {
   const { c, w, start, root } = await configured(t);
   const anonymous = await start('anonymous');
-  for (const runtime of [c.runtime, anonymous.runtime]) await assert.rejects(runtime.tool('report_work', { status: 'blocked', summary: 'x' }), /configured.*worker/);
+  for (const runtime of [c.runtime, anonymous.runtime]) await assert.rejects(runtime.tool('report_work', { status: 'blocked', subject: 'Test subject', summary: 'x' }), /configured.*worker/);
   w.runtime.responsibility = undefined;
-  await assert.rejects(w.runtime.tool('report_work', { status: 'blocked', summary: 'x' }), /configured.*worker/);
+  await assert.rejects(w.runtime.tool('report_work', { status: 'blocked', subject: 'Test subject', summary: 'x' }), /configured.*worker/);
   const message = { version: 1, kind: 'report', from: 'w', to: 'c', payload: { status: 'blocked', summary: 'x' } };
   await assert.rejects(w.runtime.receive({ ...message, to: 'w' }), /permission/);
   await assert.rejects(c.runtime.receive({ ...message, from: 'anonymous' }), /configured worker/);
@@ -325,7 +417,7 @@ test('report updates serialize, ignore payload identity and keep stored report i
     return result;
   };
   t.after(() => { releaseFirst(); c.runtime.state = state; });
-  const first = w.runtime.tool('report_work', { status: 'blocked', summary: 'first' });
+  const first = w.runtime.tool('report_work', { status: 'blocked', subject: 'Test subject', summary: 'first' });
   await queued;
   const second = w.runtime.tool('report_work', { status: 'clear' }).then(value => { secondCompleted = true; return value; });
   try {
@@ -361,10 +453,10 @@ test('retired dashboard metadata migrates only as coordinator and is never adver
 });
 test('idle/steering messages and independent status reports share reporting without worker turn', async t => {
   const { c, w, wire } = await configured(t);
-  await c.runtime.tool('send', { to: 'Builder', message: 'Implement the assigned task' });
+  await c.runtime.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Implement the assigned task' });
   assert.equal(w.messages.at(-1).busy, false);
   w.host.busy = () => true;
-  await c.runtime.tool('send', { to: 'Builder', message: 'Report progress and continue' });
+  await c.runtime.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Report progress and continue' });
   assert.equal(w.messages.at(-1).busy, true);
   const before = w.messages.length;
   await c.runtime.tool('request_status', { to: 'Builder' });
@@ -387,7 +479,7 @@ test('unknown status does not register; current port changes are bookkeeping; ev
   w.runtime.endpoint.port = newPort;
   await w.runtime.report();
   assert.equal((await c.runtime.store.read()).agents.find(a => a.sessionId === 'w').port, newPort);
-  await c.runtime.tool('send', { to: 'Builder', message: 'hello' });
+  await c.runtime.tool('send', { to: 'Builder', subject: 'Test subject', message: 'hello' });
   assert.equal(wire.at(-1).port, newPort);
   await c.runtime.receive({ version: 1, kind: 'status', from: 'removed', to: 'c', payload: { port: 40003, busy: false } });
   assert.equal((await c.runtime.store.read()).agents.length, 2);
@@ -411,7 +503,7 @@ test('coordinator unavailable leaves endpoint open; no retries/replacement and s
   assert.ok(endpoints.has(n.runtime.endpoint.port));
   assert.match(n.notices.join('\n'), /unreachable/);
   const before = wire.length;
-  await assert.rejects(w.runtime.tool('send', { to: 'Coordinator', message: 'result' }), /unreachable/);
+  await assert.rejects(w.runtime.tool('send', { to: 'Coordinator', subject: 'Test subject', message: 'result' }), /unreachable/);
   assert.equal(wire.length, before + 1);
   const port = w.runtime.endpoint.port;
   await w.runtime.close(); assert.equal(endpoints.has(port), false);

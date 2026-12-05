@@ -137,7 +137,7 @@ test('roles, wire bounds, explicit correlation and active-job work/config fences
   await assert.rejects(f.w.tool('report_handoff', { jobId: 'wrong', summary: 'x' }, 'tool'));
   await assert.rejects(f.w.tool('report_handoff', { jobId: job.jobId, summary: 'x'.repeat(4001) }, 'tool'));
   for (const op of ['send', 'reload_worker', 'resume_worker', 'remove_worker']) {
-    await assert.rejects(f.c.tool(op, { to: 'Worker', message: 'new work', confirmClosed: true }), /fenced/);
+    await assert.rejects(f.c.tool(op, { to: 'Worker', subject: 'Test subject', message: 'new work', confirmClosed: true }), /fenced/);
   }
   await assert.rejects(f.c.tool('configure_worker', { sessionId: 'w', port: f.w.endpoint.port, projectDirectory: '.', name: 'Worker', description: 'changed' }), /fenced/);
   const msg = { version: 1, kind: 'close_commit', from: 'w', to: 'w', payload: { jobId: job.jobId, instanceId: 'x', readyNonce: 'y' } };
@@ -307,7 +307,7 @@ test('unpublished close intent fences concurrent resume and controls before conf
   assert.equal((await f.entry()).closeJob, undefined);
   try {
     for (const op of ['resume_worker', 'remove_worker', 'reload_worker', 'send']) {
-      await assert.rejects(f.c.tool(op, { to: 'Worker', confirmClosed: true, message: 'new work' }), /fenced/);
+      await assert.rejects(f.c.tool(op, { to: 'Worker', confirmClosed: true, subject: 'Test subject', message: 'new work' }), /fenced/);
     }
     await assert.rejects(f.c.tool('configure_worker', { sessionId: 'w', port: f.w.endpoint.port, projectDirectory: '.', name: 'Worker', description: 'changed' }), /fenced/);
   } finally { release(); }

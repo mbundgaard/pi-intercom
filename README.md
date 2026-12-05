@@ -17,7 +17,7 @@ The value is the loop: **delegate → report back → evaluate → decide the ne
 - **Each worker has its own context.** Implementation, investigation, and review can happen in separate Pi conversations. The coordinator supplies the brief; workers return findings rather than automatically merging their full conversation histories.
 - **Delegation is a conversation.** Ask for progress, clarify a finding, or send a follow-up assignment. Configured workers can also communicate directly when useful.
 - **Visible terminals.** With [Herdr](https://herdr.dev), workers open in their own tabs without taking your focus. Windows also supports separate terminal windows.
-- **A status pane above your conversation.** A lightweight terminal monitor shows each worker's last-observed status and activity. It is a display process, not another agent or model call.
+- **A status pane above your conversation.** A lightweight terminal monitor lists each worker with its connection, its activity and a one-line summary of the last message it sent or received. It is a display process, not another agent or model call.
 - **Explicit control.** Intercom supplies the communication tools; Pi decides how to use them in response to your instructions. Creating a worker does not silently assign it work.
 
 **Intercom communicates; Pi orchestrates.** It is a local coordination layer, not an autonomous scheduler or a task-completion guarantee.
@@ -44,15 +44,17 @@ The coordinator can give one worker the launcher review and another the test rev
 
 You direct the goal and boundaries—not every message between workers. Separate worker terminals remain available whenever you want to inspect their conversations.
 
-The monitor provides a compact view alongside that workflow. Example observations:
+The monitor provides a compact view alongside that workflow. Example:
 
 ```text
-Worker       Seen           Status       Last activity
-Reviewer     3s ago         working      Reading files
-Tester       12s ago        idle         Running command
+  Worker     Connection     Activity   Direction   Summary
+  ─────────────────────────────────────────────────────────────────────────────────────
+  Builder    connected      working    received    Implement shared-folder mode
+  Auditor    connected      idle       sent        Ready for review: Audit clean, 368 tests pass
+  Tester     disconnected   closed     sent        Turn ended without a report
 ```
 
-Status is **last reported**, not proof of a live connection. An idle worker's last activity can remain visible after it finishes a turn; neither idle nor a delivered message proves an assignment is complete. Old observations are marked explicitly.
+Direction is from that worker's point of view, and Summary is the short subject its sender wrote for that message. Connection and Activity are **last observed**, not a guarantee; neither idle nor a delivered message proves an assignment is complete.
 
 ## Quick start
 
@@ -118,7 +120,7 @@ The `herdr` launcher selects the new core when `HC_TERMINAL_ID` is present; see 
 2. Anonymous worker opens its own endpoint and sends its session ID, actual port and root-relative project directory to coordinator Pi. Registration starts a normal coordinator turn when idle or queues steering when busy. It creates **no config entry or hidden pending-registration map**.
 3. Coordinator establishes the worker's real worktree and branch and calls `intercom_configure_worker` with **all seven explicit fields**: `sessionId`, `port`, `projectDirectory`, `name`, `description`, `worktree`, `branch`. This only writes config; Intercom does not create worktrees or branches. When the project folder is not inside a Git repository, there is nothing to establish: `worktree` and `branch` are left out (see [workspace modes](#workspace-modes)).
 4. Coordinator separately calls `intercom_reload_worker({to:"Builder"})`. The idle worker validates and loads its own configuration by session ID, then synchronizes Pi/Herdr tab names. **This is not Pi `/reload`, a restart, cancellation, or work assignment.** No model turn starts.
-5. Coordinator sends explicit work using `intercom_send({to:"Builder",message:"..."})`. Workers can communicate directly with configured peers. Findings do not authorize unrelated implementation. Progress questions ask for reporting and continuation, not cancellation.
+5. Coordinator sends explicit work using `intercom_send({to:"Builder",subject:"...",message:"..."})`. Workers can communicate directly with configured peers. Findings do not authorize unrelated implementation. Progress questions ask for reporting and continuation, not cancellation.
 6. Workers report as instructed and wait, without autonomous exit. Coordinator unavailability does not close the worker or cancel its assignment.
 
 Existing workers restore responsibility by session ID, bind their saved port or, if it is already in use, an OS-selected fallback, and report their actual port. Coordinator updates existing ports as bookkeeping. Status from removed/unknown sessions notifies Pi but creates no entry. Resume uses the configured project directory and full session ID, with a saved-session lookup first; a never-used Pi session might not yet exist on disk. Failure leaves config unchanged, without fabricated history or forced model turns.
@@ -162,7 +164,7 @@ Changing an existing complete worktree/branch configuration requires a matching 
 
 Old entries missing either workspace field remain readable and unchanged; they do not disable the coordinator or valid workers. Before every coordinator agent run, the extension lists workers needing migration and explicitly instructs it to establish their actual worktrees/branches, call `intercom_configure_worker`, then reload them. If the values cannot be established, it must ask the user rather than invent defaults. Missing fields prevent worker configuration loading and resume. An already-running worker is instructed to report the problem and wait. Reconfigure and reload each affected worker before assigning work. All participating sessions must load the updated extension code; `intercom_reload_worker` alone cannot upgrade an old extension.
 
-`intercom_list`, JSON worker status and monitor details carry the saved worktree/branch. In shared-folder mode `intercom_list` adds a `workspace` note and each JSON worker status entry a `workspace` value saying the workspace is the shared project folder; such workers are `configured`, not `reconfiguration_required`. These saved values are not evidence that a worker has loaded them. Extension status reports include `workspaceState` (`loaded` or `not_ready`), describing the last applied/validated configuration, not continuous Git health or task completion. Resume checks the workspace before launch, and the resumed worker independently validates and loads it again.
+`intercom_list` and JSON worker status carry the saved worktree/branch. In shared-folder mode `intercom_list` adds a `workspace` note and each JSON worker status entry a `workspace` value saying the workspace is the shared project folder; such workers are `configured`, not `reconfiguration_required`. These saved values are not evidence that a worker has loaded them. Extension status reports include `workspaceState` (`loaded` or `not_ready`), describing the last applied/validated configuration, not continuous Git health or task completion. Resume checks the workspace before launch, and the resumed worker independently validates and loads it again.
 
 ## Tools and permissions
 
@@ -173,12 +175,12 @@ Every tool rereads current config and checks the live Pi session ID. Names are c
 | `intercom_create_worker` | `projectDirectory?` (default `.`) | Coordinator; launch anonymous worker at the same root only |
 | `intercom_configure_worker` | `sessionId`, `port`, `projectDirectory`, `name`, `description`, `worktree`, `branch` | Coordinator; all seven fields required in `worktrees` mode, `worktree`/`branch` refused in `shared-folder` mode; keep `name` short (ideally one word); writes only; existing workspace changes require verified idle worker |
 | `intercom_reload_worker` | `to` (worker name) | Coordinator; idle worker validates and loads config/name without a work turn |
-| `intercom_send` | `to` (name), `message` | Configured, responsibility-loaded sessions; asynchronous message |
+| `intercom_send` | `to` (name), `subject`, `message` | Configured, responsibility-loaded sessions; asynchronous message. `subject` is one public line of at most 60 characters for the monitor; it is not delivered to the recipient |
 | `intercom_list` | None | Configured coordinator/workers; saved roster, never live health |
 | `intercom_worker_status` | `name?`, `offset?`, `limit?`, `probe?` | Configured sessions; local JSON by default, optional bounded endpoint checks for returned page |
 | `intercom_request_status` | `to` (worker name) | Coordinator; independent extension report |
 | `intercom_report_status` | None | Workers including anonymous; shared report function, never registration |
-| `intercom_report_work` | `status`, `summary?` | Configured, responsibility-loaded workers; save a public report and notify coordinator (`clear` is silent), never approve/complete work |
+| `intercom_report_work` | `status`, `subject?`, `summary?` | Configured, responsibility-loaded workers; save a public report and notify coordinator (`clear` is silent), never approve/complete work. `subject` (one public line of at most 60 characters, for the monitor) and `summary` are required except for `clear` |
 | `intercom_stop_worker` | `to` | Unsupported graceful cancellation; no side effects |
 | `intercom_close_worker` | `to` | Linux Herdr coordinator; request background handoff/save/settle/pane-close job, retain registration |
 | `intercom_report_handoff` | `jobId`, `summary` | Requested worker only; save concise public handoff, then finish the turn and wait |
@@ -204,7 +206,7 @@ There is no reminder timer and no `intercom_stop_reminders` tool. Delegating wor
 | Worker ends its turn after coordinator work without reporting or messaging the coordinator | One fixed line: `Turn ended without a report or message to you.` | Once per assignment |
 | Worker registers, or answers `intercom_request_status` | Connection details | One short JSON line |
 
-`clear` retires a worker's saved report without notifying the coordinator. Worker activity, saved reports and connectivity stay in local files: the monitor shows them, and `intercom_worker_status` reads them on demand.
+`clear` retires a worker's saved report without notifying the coordinator. Worker activity, saved reports and connectivity stay in local files: the monitor shows connection, activity and the last message's subject, and `intercom_worker_status` reads the details on demand. The `subject` of a message or report is recorded for the monitor only and is never added to what the recipient receives.
 
 The idle notice is sent by the worker's extension when its Pi run settles; it uses no model call and no timer. It is sent at most once after each coordinator message, is not retried, and is skipped if the worker already reported or messaged the coordinator since that message. It reports that the turn ended, not that the work is finished. It does not detect a worker that crashed, lost its connection, or is still running; check those in the monitor or with `intercom_worker_status({ probe: true })`. Both coordinator and worker must run a version with this behavior.
 
@@ -300,7 +302,21 @@ Older configurations without this section retain the defaults above. Configurati
 
 Both placements preserve coordinator focus. New-tab placement creates a monitor pane in its own tab; close targets that recorded pane only, even if other panes were later added to the tab or the saved placement preference changed. Ownership uncertainty or partial creation/closure requires inspection, not blind retries. Legacy panes adopted from their label alone are not authorized for tool-driven closure; they require manual inspection. Close rechecks ownership before submitting one pane-close request and observes pane absence afterward; Herdr does not provide an atomic compare-and-close operation, and pane absence does not prove all child processes exited. Monitor controls do not stop workers.
 
-The table uses aligned **Worker | Connection | Report | Activity | Seen | Last activity** columns (activity age/detail give way first on narrow panes). Report is explicitly worker-authored and separate from host activity. Activity is the last reported `working`, `thinking`, `idle`, `closed`, or `unknown` state. Seen marks evidence older than 60 seconds with `(old)`; this is not a live connection indicator. Last activity uses fixed public labels such as Reading files, Running command or Writing response and can persist after the worker settles. Recent working/thinking/idle observations use restrained colors; old evidence remains neutral and explicitly marked. `NO_COLOR` disables styling. Version 0.5.2 adds a small footer label for the Intercom package version loaded by the monitor at startup; restart the monitor after updating to load the new version. Narrow panes use a compact version label and preserve the quit hint. No read-only banner or busy/idle count summary is shown. It reads the bounded config/log snapshot and performs read-only loopback health checks, then refreshes roughly three seconds after completion, without worker prompts or model calls. Checks are bounded by 750 ms per endpoint, a four-second batch budget, 16 concurrent requests and 256 workers; no overlapping batches or retries. Closing the monitor aborts checks. Only observed activity is shown, not inferred assignments/completion. Evidence over 60 seconds old is stale; missing evidence is unknown. The number of worker rows adapts to the pane height, with an omitted count when needed. The display is clipped to pane dimensions. In the monitor pane, use **↑/↓** to select a worker and **Enter** to toggle its details (configured responsibility and observed status). Selection follows the worker across roster reorder and scrolls the visible window. **Escape** closes details first, then quits; **q** or **Ctrl+C** always quits only the display process, never agents or their panes.
+The panel is a plain list with five columns:
+
+| Column | Shows |
+|---|---|
+| **Worker** | Configured name |
+| **Connection** | `connected`, `disconnected` or `unknown`, from read-only loopback health checks. Disconnected workers sort last |
+| **Activity** | Last observed `idle`, `thinking`, `working`, `closed` or `unknown` |
+| **Direction** | `sent` or `received`, from that worker's point of view, for the last message, report or idle notice delivered to or from it; `—` when there is none |
+| **Summary** | The `subject` the sender gave that message, truncated to the pane. Reports are prefixed `Blocked:`, `Needs decision:` or `Ready for review:`; a turn that ended without a report shows `Turn ended without a report`; a message from a sender that supplied no subject shows `—` |
+
+A message between two workers shows `sent` on the sender's row and `received` on the recipient's. Only delivered messages count; registration, status and other control traffic is ignored. On narrow panes Summary gives way first, then whole columns from the right; the worker name shortens before a status column is dropped. When there are more workers than rows, one `+N more` line replaces the rest; there is no scrolling.
+
+The panel is not interactive: there is no selection, details view or key hint. **q** or **Ctrl+C** in the monitor pane quits only the display process, never agents or their panes. The Intercom version loaded by the monitor is shown in the lower-right corner; restart the monitor after updating to load new display code. Use `intercom_worker_status` for everything the panel leaves out: responsibility, worktree and branch, report summaries, observation ages, check reasons and saved handoffs.
+
+The monitor reads the bounded config/log snapshot and performs read-only loopback health checks, then refreshes roughly three seconds after completion, without worker prompts or model calls. Checks are bounded by 750 ms per endpoint, a four-second batch budget, 16 concurrent requests and 256 workers; no overlapping batches or retries. Closing the monitor aborts checks. Only observations are shown, not inferred assignments or completion; missing evidence is `unknown`. `NO_COLOR` disables styling. Logs are read as bounded tails, so the monitor remembers the newest message it has seen for each worker while it runs; after a monitor restart, a message older than the retained log tail shows `—` until the next one.
 
 Detailed phase reports require reloading participating Pi sessions. `thinking` is emitted only when the provider supplies thinking events; missing thinking events do not imply that no reasoning occurred. Streaming content, reasoning text, command arguments and tool outputs are never read or logged for status. Repeated streaming events are deduplicated; concurrent tools are tracked without recording their arguments. Legacy busy observations display as working without invented detail. No task completion is inferred from settlement.
 
@@ -310,7 +326,7 @@ Outside Herdr, messaging continues without a status pane. The browser dashboard 
 
 ### Keeping a worker for later
 
-Close the worker's Pi session manually **without removing its registration**. Its name, responsibility, session ID, directory and last saved endpoint remain in config; its Pi session history remains in Pi storage. The monitor keeps its row visible and sorts disconnected workers last, preserving saved order within each group and selection by session ID. This is a derived connection state, not a config deletion or a hidden row.
+Close the worker's Pi session manually **without removing its registration**. Its name, responsibility, session ID, directory and last saved endpoint remain in config; its Pi session history remains in Pi storage. The monitor keeps its row visible and sorts disconnected workers last, preserving saved order within each group. This is a derived connection state, not a config deletion or a hidden row.
 
 Connection is separate from historical activity and public reports. A recent matching health response means connected. Refused connections, timeouts or a mismatched session ID mean the saved worker endpoint is unreachable/unmatched—not proof the process is stopped. Old versions without health support, malformed responses, unsupported protocols and skipped checks remain unknown. Checks older than 30 seconds expire to unknown. Details show check time/reason; cached checks are discarded when a saved port changes or a worker is removed.
 
@@ -329,7 +345,7 @@ On supported **Linux + Herdr**, `intercom_close_worker({to:"Builder"})` returns 
 5. Persist closing intent, recheck pane identity, and make a final nonce-bound worker settlement challenge immediately before issuing one exact `herdr pane close` command.
 6. Observe pane absence and the original worker process's exit. Record `closed` only when both are verified; otherwise retain an explicit failure/uncertainty state. Name, responsibility, session ID and saved handoff remain registered.
 
-The latest handoff/job are visible in `intercom_list`, bounded `intercom_worker_status` JSON and monitor details—even while the worker is disconnected. A handoff is worker-authored context, not acceptance of its findings. Config may be source-controlled: keep these summaries non-secret.
+The latest handoff/job are visible in `intercom_list` and bounded `intercom_worker_status` JSON—even while the worker is disconnected. A handoff is worker-authored context, not acceptance of its findings. Config may be source-controlled: keep these summaries non-secret.
 
 Jobs have a 120-second deadline and at most 16 simultaneous coordinator jobs. Unsupported hosts, missing identity, missing summary, save failure or absent final settlement never authorize a pane close. Old workers must reload the updated extension first. Active/uncertain jobs fence new Intercom work and conflicting lifecycle/config changes. On coordinator reload, pending jobs become interrupted and closing intent becomes uncertain; no job is automatically replayed. An uncertain persisted job requires explicit operator inspection/recovery of config before a new close/resume/removal—do not erase its fence or retry blindly.
 
@@ -348,23 +364,23 @@ Results include `errors`, `truncated`, `totalInSnapshot`, and `nextOffset`. Use 
 A configured worker that has loaded its responsibility can call `intercom_report_work`:
 
 ```typescript
-intercom_report_work({ status: "blocked", summary: "The test database is unavailable; please provide a test environment or approve using a fixture." })
-intercom_report_work({ status: "needs_decision", summary: "Should the endpoint keep backward compatibility or adopt the new response format?" })
-intercom_report_work({ status: "ready_for_review", summary: "Updated the parser and added three edge-case tests; all pass. Please review before accepting the change." })
+intercom_report_work({ status: "blocked", subject: "Test database unavailable", summary: "The test database is unavailable; please provide a test environment or approve using a fixture." })
+intercom_report_work({ status: "needs_decision", subject: "Keep backward compatibility?", summary: "Should the endpoint keep backward compatibility or adopt the new response format?" })
+intercom_report_work({ status: "ready_for_review", subject: "Parser updated, 3 edge-case tests pass", summary: "Updated the parser and added three edge-case tests; all pass. Please review before accepting the change." })
 intercom_report_work({ status: "clear" })
 ```
 
-There is one latest report per worker. A new report replaces it; clear saves an empty tombstone and removes the report indicator without notifying the coordinator. Summaries are explicitly public, non-secret text (up to 2000 characters). They are sent to the coordinator, may enter its conversation history, and are saved in machine-local `.pi-intercom/reports/`—not in the metadata logs. Do not include private reasoning, credentials or raw tool payloads.
+There is one latest report per worker. A new report replaces it; clear saves an empty tombstone without notifying the coordinator (the monitor then shows `Report cleared`). Summaries are explicitly public, non-secret text (up to 2000 characters). They are sent to the coordinator, may enter its conversation history, and are saved in machine-local `.pi-intercom/reports/`—not in the metadata logs. The `subject` is a separate public line of at most 60 characters, written for a person glancing at the monitor; it is saved with the delivery record in the local logs and is not part of the coordinator notification, so the summary must stand on its own. Do not include private reasoning, credentials or raw tool payloads.
 
 The coordinator validates the configured worker identity, saves the report, then submits a short `status: summary` notification through the normal message path. Receipt does not prove the coordinator evaluated it. Reports do not automatically approve changes, assign follow-up work, resume a worker, or declare a task complete. Ready for review means **the worker is asking for review**, not that validation has been independently accepted.
 
-The monitor shows Report alongside observed Status. Enter opens the worker's current report, age and summary. Reports persist until replaced/cleared and may outlive a process restart; their timestamps are separate from activity age. Missing/unreadable reports show no report indicator, not proof there are no blockers. Removed workers' report files are not shown or automatically deleted. No automatic resend or recovery is added; if saving succeeds but notification fails, inspect the saved report before deciding whether to resend.
+The monitor shows a delivered report as that worker's last message: `sent`, with the status and subject in Summary, until a newer message to or from that worker replaces it. The full summary, status and age are in `intercom_worker_status`. Reports persist until replaced/cleared and may outlive a process restart; their timestamps are separate from activity age. A missing or unreadable report is not proof there are no blockers. Removed workers' report files are not shown or automatically deleted. No automatic resend or recovery is added; if saving succeeds but notification fails, inspect the saved report before deciding whether to resend.
 
 Reload the coordinator and participating worker Pi sessions to register the tool and new wire handler. Older versions reject the new report kind rather than silently treating it as an ordinary message.
 
 ## Local observation data
 
-The terminal monitor reads bounded metadata logs from `.pi-intercom/logs/` and names/responsibilities from shared configuration. It does not expose a web server. Logs exclude message bodies, reasoning text, tool payloads and raw errors. Keep sensitive information out of responsibility text.
+The terminal monitor reads bounded metadata logs from `.pi-intercom/logs/` and names/responsibilities from shared configuration. It does not expose a web server. Logs exclude message bodies, report summaries, reasoning text, tool payloads and raw errors. The one piece of user-written text they contain is the short public `subject` of each delivered message or report. Keep sensitive information out of subjects and responsibility text.
 
 Observations remain best effort: an old record is not a current heartbeat, a quiet log is not task completion, and transport receipt is not proof that Pi accepted or acted on a message. See the [observability reference](references/observability.md) for privacy, retention, snapshot bounds and legacy-dashboard migration.
 
@@ -398,6 +414,9 @@ The tag-only workflow is a source change for future releases; historical tags re
 
 ### Unreleased
 
+- `intercom_send` and `intercom_report_work` require a short public `subject` (one line, at most 60 characters; none for `clear`). It is recorded with the delivery receipt in the local logs for the monitor and is never added to what the recipient receives. Messages from older senders without a subject are still accepted.
+- The monitor is a plain list: **Worker | Connection | Activity | Direction | Summary**. Direction (`sent`/`received`, from the worker's point of view) and Summary show the last message, report or idle notice delivered to or from each worker. The Report, Seen and Last activity columns, worker selection, the details view and all key hints are removed; `q` and Ctrl+C still quit. `intercom_worker_status` is unchanged and remains the way to get details.
+- Upgrade: reload the coordinator and workers so every sender supplies a subject, and restart the monitor to load the new display.
 - `rules.md` now states the coordinator's objective to keep its own conversation small by delegating detailed work and asking for focused reports.
 - Shared-folder mode: a coordinator in a folder that is not inside a Git repository can now get workers ready. Workers take no worktree or branch and all sessions work directly in the project folder, without isolation or history. The mode is detected from a `.git` entry on every check and is never stored or chosen; projects inside a repository behave as in 0.13.0.
 - The packaged rules are split into `rules.md` (common), `rules-worktrees.md` and `rules-shared-folder.md`; each session receives the common rules plus the file for the detected mode.
