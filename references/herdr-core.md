@@ -33,10 +33,12 @@ From the moment the terminal request is sent, the record is a fence as before: a
 Monitor close:
 1. Validate the owned terminal, pane, caller and complete descendant inventory.
 2. Refuse any observed live descendant, including one behind a finished intermediate parent.
-3. Persist `close_pending`, then recheck identity/layout and inventory.
+3. Persist `close_pending`, then repeat steps 1 and 2 on a fresh read and require the same complete inventory as in the read before. If a terminal started or ended anywhere in the core in between, the fresh read becomes the one to repeat, at most four times.
 4. Submit one terminal stop and verify finished state.
 5. CAS-remove only the owned pane, preserving siblings and the coordinator layout.
 6. Verify absence and persist `closed`. Only confirmed closure permits a new open.
+
+Until the stop in step 4 is submitted, nothing has been stopped or removed. A failure before that point (a live descendant appeared, the caller, monitor or pane no longer matches, the inventory changed at every check, the core stopped answering, the request was superseded) puts the record back to `submitted` exactly as it was, so a later close or open works. The refusals themselves are unchanged. From the stop request on, the record is a fence as before: a lost answer, an unconfirmed stop or a failed pane removal keeps `close_pending`.
 
 This is best-effort, not an atomic compare-and-stop primitive. Core completion may terminate `die_with_parent` children; clients must not concurrently register children against an owned monitor/closing worker. No all-descendants or atomic quiescence guarantee is made. Any uncertainty retains the fence; no automatic retry, cleanup or replacement is permitted.
 

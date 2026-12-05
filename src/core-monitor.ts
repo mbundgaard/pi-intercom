@@ -336,7 +336,9 @@ export async function ensureCoreMonitorPane(options: CoreMonitorOptions): Promis
  * Core completion may cascade to die_with_parent children; other clients must
  * not concurrently attach children to this owned monitor. This is not an atomic
  * child-registration barrier or an all-descendants guarantee. Uncertainty stays
- * fenced and never authorizes replay. No whole-tab close command is issued. */
+ * fenced and never authorizes replay. No whole-tab close command is issued.
+ * Until terminal.kill is submitted nothing has been stopped or removed: a failure
+ * before that point puts the record back as it was; from that point on it is a fence. */
 export async function closeCoreMonitorPane(options: CoreMonitorOptions): Promise<CoreMonitorResult> {
   if (!['linux', 'win32'].includes(options.platform ?? process.platform)) throw fail('close unsupported on this platform; no terminal or layout changes performed');
   const env = options.env ?? process.env;
@@ -357,67 +359,76 @@ export async function closeCoreMonitorPane(options: CoreMonitorOptions): Promise
   let handle;
   try { check(); handle = await open(lock, 'wx', 0o600); await handle.close(); }
   catch { throw fail('close ownership unavailable or monitor locked; no automatic recovery'); }
+  let original: string | undefined, fenceSaved = false, stopAttempted = false;
+  const write = async (content: string, guard: () => void) => {
+    guard();
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    try {
+      const output = await open(temporary, 'wx', 0o600);
+      try { await output.writeFile(content); await output.sync(); } finally { await output.close(); }
+      guard(); await rename(temporary, file);
+    } finally { await unlink(temporary).catch(() => {}); }
+  };
   try {
-    const state = JSON.parse(await readFile(file, 'utf8'));
+    original = await readFile(file, 'utf8');
+    const state = JSON.parse(original);
     const status = await call('server.status', {});
     if (!text(status?.core?.id)) throw fail('close preflight requires permanent core identity');
     const core = status.core.id;
     validateOwner(state, root, options.sessionId, core, hash(JSON.stringify([root, options.sessionId, core])));
     if (state.caller !== caller) throw fail('ownership differs from current caller');
     if (state.stage !== 'submitted') throw fail(`partial launch (${state.stage}); inspect manually, no close or retry`);
-    const snapshot = await call('doc.get', { name: 'herdr-app' });
-    const value = layout(snapshot);
-    sameCaller(state, await call('terminal.get', { terminal: caller }), value);
-    monitorIdentity(await call('terminal.get', { terminal: state.terminal }), state);
-    ownedPane(value, state);
-    // NEVER filter by monitor labels: child workers do not inherit our labels.
-    // Include finished records to find live grandchildren behind finished parents.
-    const inventory = await call('terminal.list', { all: true });
-    if (!Array.isArray(inventory?.terminals) || inventory.terminals.length > 4096) throw fail('ambiguous descendant inventory');
-    const records = new Map<string, any>(), children = new Map<string, string[]>();
-    for (const record of inventory.terminals) {
-      if (!text(record?.address) || !['live', 'finished'].includes(record.state) ||
-          (record.parent != null && !text(record.parent)) || records.has(record.address)) throw fail('ambiguous descendant inventory');
-      records.set(record.address, record);
-      if (record.parent != null) children.set(record.parent, [...(children.get(record.parent) ?? []), record.address]);
-    }
-    monitorIdentity(records.get(state.terminal!), state);
-    const seen = new Set<string>([state.terminal!]), pending = [state.terminal!];
-    while (pending.length) {
-      for (const child of children.get(pending.pop()!) ?? []) {
-        if (seen.has(child)) throw fail('cyclic descendant inventory');
-        seen.add(child);
-        if (records.get(child).state === 'live') throw fail('close refused: live monitor descendant exists; no terminal or layout changes performed');
-        pending.push(child);
+    // One complete observation: caller, owned terminal and pane, and the whole
+    // terminal inventory without a live descendant of the monitor. Returns the
+    // inventory identity that the next observation must repeat before any stop.
+    const observe = async () => {
+      const value = layout(await call('doc.get', { name: 'herdr-app' }));
+      sameCaller(state, await call('terminal.get', { terminal: caller }), value);
+      monitorIdentity(await call('terminal.get', { terminal: state.terminal }), state);
+      ownedPane(value, state);
+      // NEVER filter by monitor labels: child workers do not inherit our labels.
+      // Include finished records to find live grandchildren behind finished parents.
+      const inventory = await call('terminal.list', { all: true });
+      if (!Array.isArray(inventory?.terminals) || inventory.terminals.length > 4096) throw fail('ambiguous descendant inventory');
+      const records = new Map<string, any>(), children = new Map<string, string[]>();
+      for (const record of inventory.terminals) {
+        if (!text(record?.address) || !['live', 'finished'].includes(record.state) ||
+            (record.parent != null && !text(record.parent)) || records.has(record.address)) throw fail('ambiguous descendant inventory');
+        records.set(record.address, record);
+        if (record.parent != null) children.set(record.parent, [...(children.get(record.parent) ?? []), record.address]);
       }
-    }
+      monitorIdentity(records.get(state.terminal!), state);
+      const seen = new Set<string>([state.terminal!]), pending = [state.terminal!];
+      while (pending.length) {
+        for (const child of children.get(pending.pop()!) ?? []) {
+          if (seen.has(child)) throw fail('cyclic descendant inventory');
+          seen.add(child);
+          if (records.get(child).state === 'live') throw fail('close refused: live monitor descendant exists; no terminal or layout changes performed');
+          pending.push(child);
+        }
+      }
+      return inventory.terminals.map((r: any) => [r.address, r.parent ?? null, r.state, r.created_ms ?? null])
+        .sort((a: any[], b: any[]) => String(a[0]).localeCompare(String(b[0])));
+    };
+    let checked = await observe();
     const finalStatus = await call('server.status', {});
     if (finalStatus?.core?.id !== core) throw fail('core identity changed; no retry');
     // Best-effort identity/descendant preflight, not an atomic child-registration
     // barrier. Do not run another task between the final checks and submission.
-    const save = async () => {
-      check();
-      const temporary = `${file}.${randomUUID()}.tmp`;
-      try {
-        const output = await open(temporary, 'wx', 0o600);
-        try { await output.writeFile(JSON.stringify(state)); await output.sync(); } finally { await output.close(); }
-        check(); await rename(temporary, file); check();
-      } finally { await unlink(temporary).catch(() => {}); }
-    };
+    const save = async () => { await write(JSON.stringify(state), check); fenceSaved = true; check(); };
     state.stage = 'close_pending'; await save();
-    const finalSnapshot = await call('doc.get', { name: 'herdr-app' });
-    const finalValue = layout(finalSnapshot);
-    sameCaller(state, await call('terminal.get', { terminal: caller }), finalValue);
-    monitorIdentity(await call('terminal.get', { terminal: state.terminal }), state);
-    ownedPane(finalValue, state);
-    // A new terminal since the checked inventory requires inspection, not a kill.
-    const finalInventory = await call('terminal.list', { all: true });
-    const inventoryIdentity = (value: any) => {
-      if (!Array.isArray(value?.terminals) || value.terminals.length > 4096) throw fail('ambiguous final descendant inventory');
-      return value.terminals.map((r: any) => [r.address, r.parent ?? null, r.state, r.created_ms ?? null])
-        .sort((a: any[], b: any[]) => String(a[0]).localeCompare(String(b[0])));
-    };
-    if (!isDeepStrictEqual(inventoryIdentity(finalInventory), inventoryIdentity(inventory))) throw fail('terminal inventory changed before close; pending fence retained');
+    // The stop is submitted only after two consecutive observations with the same
+    // inventory. A terminal that started or ended anywhere in the core in between
+    // is not a reason to give up: the newer observation, which has passed every
+    // check above, becomes the one to repeat. A bounded number of times.
+    for (let remaining = CORE_CONFLICT_ATTEMPTS; ;) {
+      const final = await observe();
+      if (isDeepStrictEqual(final, checked)) break;
+      if (--remaining <= 0) throw fail(`terminal inventory changed before close on each of ${CORE_CONFLICT_ATTEMPTS} attempts; nothing was stopped`);
+      checked = final;
+    }
+    // Checked first, so a call invalidated here is not counted as a submission.
+    check(); stopAttempted = true;
     await call('terminal.kill', { terminal: state.terminal });
     let ended;
     for (let attempt = 0; attempt < 10; attempt++) {
@@ -466,5 +477,11 @@ export async function closeCoreMonitorPane(options: CoreMonitorOptions): Promise
     if (confirmedValue.spaces.some((s: any) => s.tabs.some((t: any) => contains(t.root)))) throw fail('monitor pane absence not confirmed');
     state.stage = 'closed'; await save();
     return { outcome: 'owned monitor terminal finished and pane absence confirmed; no all-descendants guarantee', pane: state.pane, terminal: state.terminal };
+  } catch (error) {
+    // terminal.kill was never submitted: nothing was stopped or removed, so the
+    // fence this call saved guards nothing. Put the record back as it was, so a
+    // later close or open works. If that write fails, close_pending stays a fence.
+    if (fenceSaved && !stopAttempted) await write(original!, () => {}).catch(() => {});
+    throw error;
   } finally { await unlink(lock).catch(() => {}); }
 }

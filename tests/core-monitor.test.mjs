@@ -578,15 +578,109 @@ test('unrelated live terminals and finished descendants do not masquerade as liv
   assert.equal(f.calls.filter(c => c.method === 'terminal.kill').length, 1);
 });
 
-test('child registered between inventory checks fences close before kill', async t => {
-  const f = await fixture(t); await ensureCoreMonitorPane(f.options); f.calls.length = 0;
+test('child registered between inventory checks is seen by the fresh observation and refused before kill, leaving the record as it was', async t => {
+  for (const depth of ['child', 'grandchild behind a finished child']) {
+    const f = await fixture(t); await ensureCoreMonitorPane(f.options); f.calls.length = 0;
+    const saved = await readFile(f.file, 'utf8');
+    let lists = 0, fenced;
+    f.before = async method => { if (method === 'terminal.list' && lists === 1) fenced = (await f.ledger()).stage; };
+    f.after = method => {
+      if (method !== 'terminal.list' || ++lists !== 1) return;
+      if (depth === 'child') f.extraInventory.push({ address: 't10', parent: 't9', state: 'live', die_with_parent: true });
+      else f.extraInventory.push({ address: 't10', parent: 't9', state: 'finished' }, { address: 't11', parent: 't10', state: 'live', die_with_parent: true });
+    };
+    await assert.rejects(closeCoreMonitorPane(f.options), /live monitor descendant exists/);
+    assert.equal(fenced, 'close_pending'); assert.equal(lists, 2);
+    assert.deepEqual(f.mutations(), []);
+    assert.equal(await readFile(f.file, 'utf8'), saved); assert.deepEqual(await leftovers(f), []);
+    // Once the descendant has ended, the same record permits the close.
+    f.before = f.after = undefined; f.extraInventory.at(-1).state = 'finished'; f.calls.length = 0;
+    await closeCoreMonitorPane(f.options);
+    assert.equal((await f.ledger()).stage, 'closed');
+    assert.deepEqual(f.mutations().map(c => c.method), ['terminal.kill', 'doc.set']);
+  }
+});
+
+// A terminal that is no descendant of the monitor starts or ends right after chosen inventory reads.
+const churnAfterList = (f, chosen) => {
+  let lists = 0;
+  f.extraInventory.push({ address: 't20', parent: 't1', state: 'live', created_ms: 900 });
   f.after = method => {
-    if (method === 'terminal.list') f.extraInventory.push({ address: 't10', parent: 't9', state: 'live', die_with_parent: true });
+    if (method !== 'terminal.list' || !chosen(++lists)) return;
+    if (lists % 2) f.extraInventory.push({ address: `t${30 + lists}`, parent: 't2', state: 'live', created_ms: 1000 + lists });
+    else f.extraInventory.at(-1).state = 'finished';
   };
-  await assert.rejects(closeCoreMonitorPane(f.options), /inventory changed/);
-  assert.ok(f.extraInventory.length >= 1);
-  assert.equal((await f.ledger()).stage, 'close_pending');
+  return () => lists;
+};
+
+test('an unrelated terminal starting or ending between the inventory checks does not stop the close', async t => {
+  for (const lost of [1, 2, CORE_CONFLICT_ATTEMPTS - 1]) {
+    const f = await fixture(t), original = clone(f.value);
+    await ensureCoreMonitorPane(f.options); f.calls.length = 0;
+    const lists = churnAfterList(f, read => read <= lost);
+    const result = await closeCoreMonitorPane(f.options);
+    assert.match(result.outcome, /finished and pane absence/);
+    assert.equal(lists(), lost + 2); // One more observation per change, then the two that agree.
+    assert.deepEqual(f.mutations().map(c => c.method), ['terminal.kill', 'doc.set']);
+    assert.equal((await f.ledger()).stage, 'closed'); assert.deepEqual(f.value, original);
+    assert.deepEqual(await leftovers(f), []);
+  }
+});
+
+test('an inventory that changes at every check gives up without stopping anything or blocking close and open', async t => {
+  const f = await fixture(t); await ensureCoreMonitorPane(f.options); f.calls.length = 0;
+  const saved = await readFile(f.file, 'utf8'), before = clone(f.value);
+  const lists = churnAfterList(f, () => true);
+  await assert.rejects(closeCoreMonitorPane(f.options), /terminal inventory changed before close on each of 4 attempts; nothing was stopped/);
+  assert.equal(lists(), 1 + CORE_CONFLICT_ATTEMPTS);
+  assert.deepEqual(f.mutations(), []); assert.deepEqual(f.value, before);
+  assert.equal(await readFile(f.file, 'utf8'), saved); assert.deepEqual(await leftovers(f), []);
+  f.after = undefined; f.calls.length = 0;
+  const others = f.extraInventory; f.extraInventory = []; // This fake's label-scoped list does not filter by label.
+  assert.match((await ensureCoreMonitorPane(f.options)).outcome, /existing owned/);
   assert.deepEqual(f.mutations(), []);
+  f.extraInventory = others;
+  await closeCoreMonitorPane(f.options);
+  assert.equal((await f.ledger()).stage, 'closed');
+  assert.deepEqual(f.mutations().map(c => c.method), ['terminal.kill', 'doc.set']);
+});
+
+test('a failure after the saved close fence and before terminal.kill puts the record back as it was', async t => {
+  // Each mode strikes after close_pending is on disk and before terminal.kill is sent.
+  const modes = {
+    'caller moved': { strike: f => { f.caller.created_ms++; }, message: /caller moved or identity changed/, restore: f => { f.caller.created_ms--; } },
+    'monitor identity changed': { strike: f => { f.monitor.keep = true; }, message: /ownership changed/, restore: f => { f.monitor.keep = false; } },
+    'monitor pane moved': { strike: f => { f.value.spaces[0].tabs[0].root.children.reverse(); }, message: /placement changed/, restore: f => { f.value.spaces[0].tabs[0].root.children.reverse(); } },
+    'layout became unsupported': { strike: f => { f.value.spaces[0].tabs[1].root.type = 'stack'; }, message: /unsupported tab root/, restore: f => { f.value.spaces[0].tabs[1].root.type = 'row'; } },
+    'read failed': { strike: () => { throw new Error('connection lost'); }, message: /connection lost/ },
+    'request superseded': { strike: f => { f.stale = true; }, message: /superseded/, restore: f => { f.stale = false; } },
+    // Not at a read: the validity check immediately before terminal.kill would be sent.
+    'superseded at submission': { atSubmission: true, message: /superseded/ },
+  };
+  for (const [name, mode] of Object.entries(modes)) {
+    const f = await fixture(t); await ensureCoreMonitorPane(f.options); f.calls.length = 0;
+    const saved = await readFile(f.file, 'utf8');
+    let fenced, lists = 0, checks;
+    f.options.assertCurrent = () => { if (f.stale || (checks !== undefined && ++checks === 2)) throw new Error('Monitor request superseded'); };
+    f.before = async method => {
+      // The fence is saved between the first observation and this second layout read.
+      if (method === 'doc.get' && f.calls.filter(c => c.method === 'doc.get').length === 2) {
+        fenced = (await f.ledger()).stage;
+        if (!mode.atSubmission) mode.strike(f);
+      }
+    };
+    // The second inventory read is the last request before terminal.kill.
+    f.after = method => { if (mode.atSubmission && method === 'terminal.list' && ++lists === 2) checks = 0; };
+    await assert.rejects(closeCoreMonitorPane(f.options), mode.message, name);
+    assert.equal(fenced, 'close_pending', name);
+    assert.deepEqual(f.mutations(), [], name);
+    assert.equal(await readFile(f.file, 'utf8'), saved, name); assert.deepEqual(await leftovers(f), [], name);
+    f.before = f.after = undefined; checks = undefined; mode.restore?.(f); f.calls.length = 0;
+    assert.match((await ensureCoreMonitorPane(f.options)).outcome, /existing owned/, name);
+    await closeCoreMonitorPane(f.options);
+    assert.equal((await f.ledger()).stage, 'closed', name);
+    assert.deepEqual(f.mutations().map(c => c.method), ['terminal.kill', 'doc.set'], name);
+  }
 });
 
 test('malformed or duplicate full inventory cannot be interpreted as child-free', async t => {
