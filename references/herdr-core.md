@@ -11,7 +11,9 @@
 
 The app's `src/mirror_sync.rs` reads/writes its machine-owned `herdr-app` document through core `doc.get`/`doc.set`, using an expected version. `src/mirror.rs` separates shared spaces/tabs/layout from screen-private focus. `src/window.rs` applies document updates and qualifies remote IDs.
 
-Intercom uses this route to change the **actual tab name**, not merely a session title or label. Naming changes only the uniquely mapped worker tab. Launch preflight, terminal creation and dedicated-tab attachment share one bounded verified connection. Conflicts, disconnects and uncertain mutations are not replayed. The coordinator's tab name is preserved.
+Intercom uses this route to change the **actual tab name**, not merely a session title or label. Naming changes only the uniquely mapped worker tab. Launch preflight, terminal creation and dedicated-tab attachment share one bounded verified connection. Disconnects, timeouts and uncertain mutations are not replayed.
+
+One rejection is different. When two writers change the layout at the same moment, the core refuses the later `doc.set` because its expected version is no longer current: JSON-RPC error code `-32000` with `data.kind` `conflict` (the schema states that `data.kind` is stable and lists `conflict` for `doc.set` only). That answer proves nothing was written. Intercom then reads the document again, recomputes its change from that read and writes again, at most four attempts in total, on the same connection. This applies to every layout write: tab renaming, worker tab attachment, monitor pane open and close, and worker pane removal. A previously computed document is never sent twice. Any other rejection, including the same code with another kind, keeps the no-replay rule. The coordinator's tab name is preserved.
 
 This is a **source-backed private-format adapter**, not an upstream promise of a stable versioned UI API. Core documents are opaque JSON; core's version does not establish the connected app's version. Intercom accepts compatible later product releases and prerelease labels without a release allowlist. Protocol generation/framing, permanent identity and supported document operations are still validated because they determine whether an operation can be performed correctly. Rows/columns and terminal/mod blocks are supported; the naming helper also accepts mod-only floats. Monitor layout intentionally requires a narrower float-free subset. Stacks, terminal floats, dynamic content and ambiguous identities fail closed.
 
@@ -35,7 +37,7 @@ Linux worker closure additionally checks canonical session headers and process s
 
 ## Validation boundaries
 
-Local validation covers transport framing/errors, core identity/version checks, CAS conflicts, no-replay behavior, missing/ambiguous layout refusal, quoting/root isolation, ownership, descendant refusal, handoff commit ordering, process-exit observation, monitor close/reopen and sibling preservation. Tests use mocked API connections and disposable files; no real workers are needed.
+Local validation covers transport framing/errors, core identity/version checks, bounded CAS conflict retries from a fresh read, no-replay behavior for everything else, missing/ambiguous layout refusal, quoting/root isolation, ownership, descendant refusal, handoff commit ordering, process-exit observation, monitor close/reopen and sibling preservation. Tests use mocked API connections and disposable files; no real workers are needed.
 
 Adapter fixtures strip inherited `HC_*` and `HERDR_*` variables. A prior development test inherited the coordinator terminal and changed its tab to a fixture name; this was an isolation bug. The owner restored the title to **Main**. The test isolation fix prevents those mocked sessions from accessing the live connection again.
 

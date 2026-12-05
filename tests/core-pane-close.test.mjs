@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, rm, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { createCoreCloseProvider } from '../dist/core-pane-close.js';
+import { CORE_CONFLICT_ATTEMPTS, CoreConflictError } from '../dist/herdr-core.js';
 
 async function fixture(t) {
   const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hc-close-')));
@@ -17,6 +18,7 @@ async function fixture(t) {
   };
   const call = async (method, params) => {
     calls.push({ method, params });
+    await f.before?.(method, params);
     let result;
     if (method === 'server.status') result = { version: f.coreVersion, core: { id: core, name: 'host' }, pid: 99 };
     else if (method === 'terminal.get') result = records.get(params.terminal);
@@ -62,7 +64,27 @@ test('lost stop response remains uncertain and never permits replay', async t =>
   await assert.rejects(f.c.close(f.identity, 'worker', f.guard, f.commit));
   assert.equal(f.calls.filter(c => c.method === 'terminal.kill').length, 1);
 });
-test('layout CAS conflict after termination is uncertain, with Main preserved', async t => {
+test('a lost compare-and-set after termination removes the pane from the fresh document', async t => {
+  const f = await fixture(t); let lost = 0;
+  f.before = method => {
+    if (method !== 'doc.set' || lost >= 2) return;
+    f.value.spaces[0].tabs[0].name = `Main ${++lost}`; f.version++; // Another writer landed first.
+    throw new CoreConflictError();
+  };
+  assert.deepEqual(await f.c.close(f.identity, 'worker', f.guard, f.commit), { paneClosed: true, workerExited: true });
+  assert.deepEqual(f.calls.filter(c => c.method === 'doc.set').map(c => c.params.version), [1, 2, 3]);
+  assert.deepEqual(f.value.spaces[0].tabs.map(tab => tab.name), ['Main 2']);
+  assert.equal(f.calls.filter(c => c.method === 'terminal.kill').length, 1);
+});
+test('conflict retries after termination are bounded and end uncertain, without a second stop', async t => {
+  const f = await fixture(t);
+  f.before = method => { if (method === 'doc.set') { f.version++; throw new CoreConflictError(); } };
+  await assert.rejects(f.c.close(f.identity, 'worker', f.guard, f.commit), /uncertain/);
+  assert.equal(f.calls.filter(c => c.method === 'doc.set').length, CORE_CONFLICT_ATTEMPTS);
+  assert.equal(f.calls.filter(c => c.method === 'terminal.kill').length, 1);
+  assert.equal(f.value.spaces[0].tabs.length, 2);
+});
+test('unclassified layout rejection after termination is uncertain, with Main preserved', async t => {
   const f = await fixture(t), main = structuredClone(f.value.spaces[0].tabs[0]);
   f.after = method => { if (method === 'doc.set') throw new Error('conflict'); };
   await assert.rejects(f.c.close(f.identity, 'worker', f.guard, f.commit), /uncertain/);

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { CloseProvider, WorkerPaneIdentity } from './handoff.js';
 import { linuxProcessIdentity } from './pane-close.js';
-import { coreCall, defaultCoreEndpoint, locateTerminalTab, terminalAddress, withCoreSession, type CoreCall } from './herdr-core.js';
+import { coreCall, defaultCoreEndpoint, locateTerminalTab, retryCoreConflict, terminalAddress, withCoreSession, type CoreCall } from './herdr-core.js';
 
 interface ProcessIdentity { start: string; state: string }
 export interface CorePaneCloseOptions {
@@ -292,29 +292,32 @@ export function createCoreCloseProvider(options: CorePaneCloseOptions): ClosePro
           }
           if (!finished || !workerExited) return { paneClosed: false, workerExited };
           await ctx.core();
-          const current = await ctx.readView();
-          requireProof(current.version >= proof.current.version);
-          await ctx.checkOwn(current);
-          preserveBlocks(proof.current, current, target.paneId);
-          const present = current.terminals.get(target.terminalId);
-          if (present) {
-            requireProof(samePlace(present, proof.current.terminals.get(target.terminalId)));
-            const value = removal(current, target);
-            const planned = view({ version: current.version, value }, caller);
-            requireProof(!planned.terminals.has(target.terminalId) && !planned.ids.has(target.paneId));
-            preserveBlocks(current, planned, target.paneId);
-            ctx.guard();
-            const written = await ctx.query('doc.set', { name: DOCUMENT, version: current.version, value });
-            requireProof(Number.isSafeInteger(written?.version) && written.version === current.version + 1);
-            const observed = await ctx.readView();
-            requireProof(observed.version >= written.version && !observed.terminals.has(target.terminalId) && !observed.ids.has(target.paneId));
-            if (observed.version === written.version) requireProof(isDeepStrictEqual(observed.value, value));
-            preserveBlocks(planned, observed, target.paneId);
-            await ctx.checkOwn(observed);
-          } else {
-            // The app can reconcile first. Absence alone is NOT ownership proof.
-            requireProof(!current.ids.has(target.paneId));
-          }
+          // Only a proven version conflict repeats the removal, from a fresh document.
+          await retryCoreConflict(async () => {
+            const current = await ctx.readView();
+            requireProof(current.version >= proof.current.version);
+            await ctx.checkOwn(current);
+            preserveBlocks(proof.current, current, target.paneId);
+            const present = current.terminals.get(target.terminalId);
+            if (present) {
+              requireProof(samePlace(present, proof.current.terminals.get(target.terminalId)));
+              const value = removal(current, target);
+              const planned = view({ version: current.version, value }, caller);
+              requireProof(!planned.terminals.has(target.terminalId) && !planned.ids.has(target.paneId));
+              preserveBlocks(current, planned, target.paneId);
+              ctx.guard();
+              const written = await ctx.query('doc.set', { name: DOCUMENT, version: current.version, value });
+              requireProof(Number.isSafeInteger(written?.version) && written.version === current.version + 1);
+              const observed = await ctx.readView();
+              requireProof(observed.version >= written.version && !observed.terminals.has(target.terminalId) && !observed.ids.has(target.paneId));
+              if (observed.version === written.version) requireProof(isDeepStrictEqual(observed.value, value));
+              preserveBlocks(planned, observed, target.paneId);
+              await ctx.checkOwn(observed);
+            } else {
+              // The app can reconcile first. Absence alone is NOT ownership proof.
+              requireProof(!current.ids.has(target.paneId));
+            }
+          });
           await ctx.core(); ctx.guard();
           return { paneClosed: true, workerExited: true };
         });

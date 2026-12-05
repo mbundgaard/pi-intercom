@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { coreCall, locateTerminalTab, terminalAddress, type CoreCall } from './herdr-core.js';
+import { coreCall, locateTerminalTab, retryCoreConflict, terminalAddress, type CoreCall } from './herdr-core.js';
 
 /** Source-pinned adapter, NOT a public app-layout schema or a UI readiness probe.
  * hc 0.1.18's public doc API treats values as opaque JSON. The layout below is
@@ -54,7 +54,8 @@ export interface CoreWorkerLayoutAttachment {
 }
 
 /** All attach failures are post-creation uncertainty, including validation and
- * CAS conflicts. No cleanup, retry, replacement, fallback, or terminal killing.
+ * repeated CAS conflicts. No cleanup, replacement, fallback, or terminal killing;
+ * only a proven version conflict is recomputed from a fresh document and retried.
  * The launcher must propagate this to its existing uncertain-launch fence. */
 export class CoreWorkerLayoutUncertainError extends Error {
   readonly outcomeUncertain = true;
@@ -187,23 +188,26 @@ export async function attachCoreWorkerLayout(ticket: CoreWorkerLayoutPreflight, 
       if (r.labels?.['herdr.space'] || r.labels?.['herdr.tab']) throw error('worker already has placement labels');
     };
     unplaced(record);
-    const doc = snapshot(await call('doc.get', { name: DOCUMENT }));
-    if (doc.version < ticket.version) throw error('app document version regressed since preflight');
-    const value = structuredClone(doc.value);
-    const { location, ids, terminals } = inspect(value, ticket.caller);
-    if (terminals.has(address) || location.space.tabs.length >= 512) throw error('worker already placed or app tab limit reached');
-    const tab = `tb${randomUUID().replaceAll('-', '')}`, pane = `p${randomUUID().replaceAll('-', '')}`;
-    if (ids.has(tab) || ids.has(pane) || tab === pane) throw error('generated app identity collision');
-    const added = { id: tab, name: ticket.name, root: { id: tab, type: 'row', children: [{ id: pane, type: 'block', content: { terminal: address } }] } };
-    location.space.tabs.push(added);
-    inspect(value, ticket.caller); // Also enforce post-append tree bounds.
-    snapshot({ version: doc.version, value });
-    await identity(call, ticket.coreId);
-    live(await call('terminal.get', { terminal: ticket.caller }), ticket.caller, ticket.callerCreatedMs);
-    const fresh = await call('terminal.get', { terminal: address });
-    worker(fresh, ticket, address, createdMs); unplaced(fresh);
-    const written = await call('doc.set', { name: DOCUMENT, version: doc.version, value });
-    if (!Number.isSafeInteger(written?.version) || written.version !== doc.version + 1) throw error('unconfirmed document write');
+    const { value, location, tab, pane, added, written } = await retryCoreConflict(async () => {
+      const doc = snapshot(await call('doc.get', { name: DOCUMENT }));
+      if (doc.version < ticket.version) throw error('app document version regressed since preflight');
+      const value = structuredClone(doc.value);
+      const { location, ids, terminals } = inspect(value, ticket.caller);
+      if (terminals.has(address) || location.space.tabs.length >= 512) throw error('worker already placed or app tab limit reached');
+      const tab = `tb${randomUUID().replaceAll('-', '')}`, pane = `p${randomUUID().replaceAll('-', '')}`;
+      if (ids.has(tab) || ids.has(pane) || tab === pane) throw error('generated app identity collision');
+      const added = { id: tab, name: ticket.name, root: { id: tab, type: 'row', children: [{ id: pane, type: 'block', content: { terminal: address } }] } };
+      location.space.tabs.push(added);
+      inspect(value, ticket.caller); // Also enforce post-append tree bounds.
+      snapshot({ version: doc.version, value });
+      await identity(call, ticket.coreId);
+      live(await call('terminal.get', { terminal: ticket.caller }), ticket.caller, ticket.callerCreatedMs);
+      const fresh = await call('terminal.get', { terminal: address });
+      worker(fresh, ticket, address, createdMs); unplaced(fresh);
+      const written = await call('doc.set', { name: DOCUMENT, version: doc.version, value });
+      if (!Number.isSafeInteger(written?.version) || written.version !== doc.version + 1) throw error('unconfirmed document write');
+      return { value, location, tab, pane, added, written };
+    });
     const confirm = async () => {
       const observed = snapshot(await call('doc.get', { name: DOCUMENT }));
       if (observed.version < written.version) throw error('stale document readback');

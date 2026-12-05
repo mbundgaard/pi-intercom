@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import path from 'node:path';
-import { defaultCoreEndpoint, locateTerminalTab, renameCoreTab, terminalAddress, withCoreSession } from '../dist/herdr-core.js';
+import { CORE_CONFLICT_ATTEMPTS, CoreConflictError, defaultCoreEndpoint, locateTerminalTab, renameCoreTab, retryCoreConflict, terminalAddress, withCoreSession } from '../dist/herdr-core.js';
 
 test('inherited terminal socket wins over unrelated default core settings', async () => {
   const socket = path.resolve('owned-core.sock');
@@ -55,15 +55,67 @@ test('missing, ambiguous or changed terminal ownership refuses before mutation',
   }), /identity changed/);
   assert.equal(f.calls.some(c => c.method === 'doc.set'), false);
 });
-test('CAS conflict or uncertain mutation acknowledgment is never replayed', async () => {
-  for (const mode of ['conflict', 'malformed']) {
+test('unclassified rejection or uncertain mutation acknowledgment is never replayed', async () => {
+  for (const mode of ['rejected', 'malformed']) {
     const f = fixture(); let mutations = 0;
     await assert.rejects(renameCoreTab('t1', 'Worker', async (method, params) => {
-      if (method === 'doc.set') { mutations++; if (mode === 'conflict') throw new Error('conflict'); return {}; }
+      // An error that merely mentions a conflict is not the proven refusal.
+      if (method === 'doc.set') { mutations++; if (mode === 'rejected') throw new Error('conflict'); return {}; }
       return f.call(method, params);
     }));
     assert.equal(mutations, 1);
   }
+});
+
+// A second writer that lands just before our doc.set: the core refuses ours.
+function contended(f, rounds, change = value => { value.futureField.concurrent = (value.futureField.concurrent ?? 0) + 1; }) {
+  let lost = 0;
+  return async (method, params) => {
+    if (method !== 'doc.set' || lost >= rounds) return f.call(method, params);
+    lost++;
+    f.calls.push({ method, params: structuredClone(params), refused: true });
+    const current = await f.call('doc.get', { name: 'herdr-app' }); f.calls.pop();
+    change(current.value);
+    await f.call('doc.set', { name: 'herdr-app', version: current.version, value: current.value }); f.calls.pop();
+    throw new CoreConflictError();
+  };
+}
+test('a lost compare-and-set is recomputed from a fresh read and then succeeds', async () => {
+  const f = fixture();
+  await renameCoreTab('t1', 'Worker', contended(f, 2));
+  const writes = f.calls.filter(c => c.method === 'doc.set');
+  assert.deepEqual(writes.map(c => [c.params.version, c.refused === true]), [[3, true], [4, true], [5, false]]);
+  // Every attempt starts from its own read, and carries the other writer's change.
+  assert.deepEqual(f.calls.map(c => c.method), ['terminal.get', 'doc.get', 'terminal.get', 'doc.set',
+    'terminal.get', 'doc.get', 'terminal.get', 'doc.set', 'terminal.get', 'doc.get', 'terminal.get', 'doc.set', 'doc.get']);
+  assert.deepEqual(writes.map(c => c.params.value.futureField.concurrent), [undefined, 1, 2]);
+  const stored = (await f.call('doc.get', { name: 'herdr-app' })).value;
+  assert.equal(stored.spaces[0].tabs[0].name, 'Worker'); assert.equal(stored.futureField.concurrent, 2);
+});
+test('conflict retries are bounded and end as a definite refusal', async () => {
+  const f = fixture();
+  await assert.rejects(renameCoreTab('t1', 'Worker', contended(f, Infinity)), error => {
+    assert.ok(error instanceof CoreConflictError); assert.equal('uncertain' in error, false);
+    assert.match(error.message, /nothing was written/); return true;
+  });
+  assert.equal(CORE_CONFLICT_ATTEMPTS, 4);
+  assert.equal(f.calls.filter(c => c.method === 'doc.set').length, CORE_CONFLICT_ATTEMPTS);
+  assert.equal(f.calls.filter(c => c.method === 'doc.get').length, CORE_CONFLICT_ATTEMPTS);
+  assert.equal((await f.call('doc.get', { name: 'herdr-app' })).value.spaces[0].tabs[0].name, '');
+});
+test('a retry that finds the name already applied writes nothing more', async () => {
+  const f = fixture();
+  await renameCoreTab('t1', 'Worker', contended(f, 1, value => { value.spaces[0].tabs[0].name = 'Worker'; }));
+  assert.deepEqual(f.calls.filter(c => c.method === 'doc.set').map(c => c.refused), [true]);
+});
+test('only the conflict error repeats an attempt; any other failure ends it at once', async () => {
+  let attempts = 0;
+  await assert.rejects(retryCoreConflict(async () => { attempts++; throw new Error('timed out; outcome uncertain'); }), /uncertain/);
+  assert.equal(attempts, 1);
+  attempts = 0;
+  await assert.rejects(retryCoreConflict(async () => { if (++attempts === 2) throw new Error('identity changed'); throw new CoreConflictError(); }), /identity changed/);
+  assert.equal(attempts, 2);
+  assert.equal(await retryCoreConflict(async () => 'first try'), 'first try');
 });
 
 const core = { id: 'core-local', name: 'local' };
@@ -149,6 +201,60 @@ test('API errors identify method and code without exposing server payloads', asy
     assert.match(error.message, /API rejected request doc.get; RPC code -32602/);
     assert.doesNotMatch(error.message, /secret|private/); return true;
   });
+});
+
+const rpcError = (request, child, error, extra = {}) => child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error, ...extra })}\n`);
+// Verbatim shape returned by hc 0.1.18 for a doc.set whose version is no longer current.
+const conflict = () => ({ code: -32000, message: 'document "herdr-app" is at version 4, not 3', data: { hint: 'read doc.get and retry with its version', kind: 'conflict' } });
+test('a doc.set version conflict keeps the verified connection usable and is retried on it', async () => {
+  const f = fixture(); let refused = 0;
+  const t = transport((request, child, reply) => {
+    if (request.method === 'doc.set' && refused++ === 0) return rpcError(request, child, conflict());
+    f.call(request.method, request.params).then(value => reply(request, value));
+  });
+  await withCoreSession(call => renameCoreTab('t1', 'Worker', call), t.options);
+  assert.deepEqual(t.requests.map(r => r.method), ['hello', 'server.status', 'terminal.get', 'doc.get', 'terminal.get', 'doc.set',
+    'terminal.get', 'doc.get', 'terminal.get', 'doc.set', 'doc.get']);
+  assert.equal(t.starts, 1); assert.equal(t.kills, 1);
+});
+test('exhausted conflicts are a definite refusal, unless an earlier request already mutated', async () => {
+  const f = fixture();
+  const t = transport((request, child, reply) => {
+    if (request.method === 'doc.set') return rpcError(request, child, conflict());
+    f.call(request.method, request.params).then(value => reply(request, value));
+  });
+  await assert.rejects(withCoreSession(call => renameCoreTab('t1', 'Worker', call), t.options), error => {
+    assert.ok(error instanceof CoreConflictError); assert.equal('uncertain' in error, false);
+    assert.doesNotMatch(error.message, /version 4|hint|session unusable/); return true;
+  });
+  assert.equal(t.requests.filter(r => r.method === 'doc.set').length, CORE_CONFLICT_ATTEMPTS);
+  const m = transport((request, child, reply) => request.method === 'doc.set' ? rpcError(request, child, conflict()) : reply(request, {}),
+    { hello: { ...hello(), methods: [...hello().methods, 'terminal.label'] } });
+  await assert.rejects(withCoreSession(async call => { await call('terminal.label', {}); await call('doc.set', {}); }, m.options),
+    error => error.uncertain === true && /outcome uncertain/.test(error.message));
+});
+test('every other rejection of a write stays fatal and uncertain, including look-alikes', async () => {
+  const cases = [
+    ['doc.set', { ...conflict(), data: { kind: 'internal' } }],
+    ['doc.set', { ...conflict(), data: { kind: 'unavailable' } }],
+    ['doc.set', { code: -32000, message: 'conflict' }],
+    ['doc.set', { code: -32000, message: 'conflict', data: 'conflict' }],
+    ['doc.set', { ...conflict(), code: -32603 }],
+    ['doc.set', conflict(), { result: { version: 4 } }],
+    ['doc.set', null],
+  ];
+  for (const [method, error, extra] of cases) {
+    const t = transport((request, child, reply) => request.method === method ? rpcError(request, child, error, extra) : reply(request, {}));
+    let later = 0;
+    await assert.rejects(withCoreSession(async call => {
+      try { await call(method, {}); } catch { later++; await call('doc.get', {}); }
+    }, t.options), e => e.uncertain === true && /session unusable; outcome uncertain; do not replay/.test(e.message));
+    assert.equal(later, 1);
+    assert.deepEqual(t.requests.map(r => r.method), ['hello', 'server.status', method]);
+  }
+  // The same error object on any other method is not the document refusal.
+  const t = transport((request, child) => rpcError(request, child, conflict()));
+  await assert.rejects(withCoreSession(call => call('doc.get', {}), t.options), e => !(e instanceof CoreConflictError) && /session unusable/.test(e.message));
 });
 
 test('known registry-writer failure gives an actionable diagnosis without exposing arbitrary data', async () => {

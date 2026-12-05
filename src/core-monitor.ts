@@ -2,7 +2,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { coreCall, withCoreSession, locateTerminalTab, terminalAddress, type CoreCall } from './herdr-core.js';
+import { coreCall, withCoreSession, locateTerminalTab, retryCoreConflict, terminalAddress, type CoreCall } from './herdr-core.js';
 
 export type CoreMonitorPlacement = 'coordinator-tab' | 'new-tab';
 export interface CoreMonitorOptions {
@@ -134,7 +134,8 @@ function attach(value: any, owner: Owner, terminal: string) {
 
 /** Explicit open only. This edits the local core's machine-owned document; a
  * remote Windows app qualifies its IDs when projecting it. No app commands,
- * window launch, focus changes, terminal labels for auto-adoption, or retries.
+ * window launch, focus changes, terminal labels for auto-adoption, or retries
+ * (other than recomputing a layout write the core refused as a version conflict).
  * Success proves shared data, NOT attached-window rendering or process readiness. */
 export async function ensureCoreMonitorPane(options: CoreMonitorOptions): Promise<CoreMonitorResult> {
   if (!['coordinator-tab', 'new-tab'].includes(options.placement ?? '')) throw fail('explicit monitor placement required');
@@ -285,14 +286,19 @@ export async function ensureCoreMonitorPane(options: CoreMonitorOptions): Promis
     state.stage = 'attach_pending'; await save();
     await sameCore();
     monitorIdentity(await call('terminal.get', { terminal: state.terminal }), state);
-    const fresh = await call('doc.get', { name: 'herdr-app' });
-    const freshValue = layout(fresh);
-    sameCaller(state, await call('terminal.get', { terminal: caller }), freshValue);
-    if (!isDeepStrictEqual(locateTerminalTab(freshValue, caller).tab.root, at.tab.root)) throw fail('caller layout changed during launch');
-    const updated = attach(freshValue, state, state.terminal!);
-    await sameCore();
-    const written = await call('doc.set', { name: 'herdr-app', version: fresh.version, value: updated });
-    if (!Number.isSafeInteger(written?.version) || written.version !== fresh.version + 1) throw fail('layout acknowledgment uncertain; do not replay');
+    // Only a proven version conflict repeats this step, from a fresh document.
+    const owner = state;
+    const written = await retryCoreConflict(async () => {
+      const fresh = await call('doc.get', { name: 'herdr-app' });
+      const freshValue = layout(fresh);
+      sameCaller(owner, await call('terminal.get', { terminal: caller }), freshValue);
+      if (!isDeepStrictEqual(locateTerminalTab(freshValue, caller).tab.root, at.tab.root)) throw fail('caller layout changed during launch');
+      const updated = attach(freshValue, owner, owner.terminal!);
+      await sameCore();
+      const written = await call('doc.set', { name: 'herdr-app', version: fresh.version, value: updated });
+      if (!Number.isSafeInteger(written?.version) || written.version !== fresh.version + 1) throw fail('layout acknowledgment uncertain; do not replay');
+      return written;
+    });
     await sameCore();
     const observed = await call('doc.get', { name: 'herdr-app' });
     const observedValue = layout(observed);
@@ -405,14 +411,16 @@ export async function closeCoreMonitorPane(options: CoreMonitorOptions): Promise
       if (attempt < 9) await new Promise(resolve => setTimeout(resolve, 100));
     }
     if (ended.state !== 'finished') throw fail('terminal stop not confirmed; pending fence retained');
-    const after = await call('doc.get', { name: 'herdr-app' });
-    const remaining = layout(after);
-    sameCaller(state, await call('terminal.get', { terminal: caller }), remaining);
-    const nodes: any[] = [];
-    const visit = (node: any) => { nodes.push(node); for (const child of node.children ?? []) visit(child); };
-    for (const space of remaining.spaces) for (const tab of space.tabs) visit(tab.root);
-    const target = nodes.filter(n => n.content?.terminal === state.terminal || n.id === state.pane);
-    if (target.length) {
+    // Only a proven version conflict repeats the removal, from a fresh document.
+    await retryCoreConflict(async () => {
+      const after = await call('doc.get', { name: 'herdr-app' });
+      const remaining = layout(after);
+      sameCaller(state, await call('terminal.get', { terminal: caller }), remaining);
+      const nodes: any[] = [];
+      const visit = (node: any) => { nodes.push(node); for (const child of node.children ?? []) visit(child); };
+      for (const space of remaining.spaces) for (const tab of space.tabs) visit(tab.root);
+      const target = nodes.filter(n => n.content?.terminal === state.terminal || n.id === state.pane);
+      if (!target.length) return;
       ownedPane(remaining, state);
       const space = remaining.spaces.find((s: any) => s.id === state.space);
       const tab = space.tabs.find((t: any) => t.id === state.tab);
@@ -433,7 +441,7 @@ export async function closeCoreMonitorPane(options: CoreMonitorOptions): Promise
       locateTerminalTab(remaining, caller);
       const write = await call('doc.set', { name: 'herdr-app', version: after.version, value: remaining });
       if (write?.version !== after.version + 1) throw fail('pane removal acknowledgment uncertain');
-    }
+    });
     const confirmed = await call('doc.get', { name: 'herdr-app' });
     const confirmedValue = layout(confirmed);
     sameCaller(state, await call('terminal.get', { terminal: caller }), confirmedValue);

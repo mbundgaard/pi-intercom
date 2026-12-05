@@ -20,6 +20,28 @@ const statusValid = (value: any): boolean => object(value) && versionLabel(value
 const sameCore = (a: any, b: any): boolean => a.id === b.id && a.name === b.name;
 const READ_METHODS = new Set(['hello', 'server.status', 'terminal.get', 'terminal.list', 'doc.get']);
 
+/** The one rejection that proves nothing was written: doc.set compared its expected
+ * version with a newer document and refused. The core schema gives every error a
+ * stable `data.kind` and lists `conflict` for doc.set alone. Any other rejection, a
+ * timeout or a closed connection can follow a completed write: no replay for those. */
+export class CoreConflictError extends Error {
+  constructor() {
+    super('PiIntercom Herdr core: layout document changed concurrently; this write was refused and nothing was written');
+    this.name = 'CoreConflictError';
+  }
+}
+/** Attempts per layout write, including the first. */
+export const CORE_CONFLICT_ATTEMPTS = 4;
+/** Repeat one whole read-recompute-write step, only after a proven version conflict.
+ * `attempt` MUST read the document again and derive its change from that read; a
+ * previously computed document is never sent twice. */
+export async function retryCoreConflict<T>(attempt: () => Promise<T>): Promise<T> {
+  for (let remaining = CORE_CONFLICT_ATTEMPTS; ;) {
+    try { return await attempt(); }
+    catch (error) { if (!(error instanceof CoreConflictError) || --remaining <= 0) throw error; }
+  }
+}
+
 export interface CoreSessionOptions {
   /** Explicit core endpoint. Otherwise use the calling terminal's socket first. */
   endpoint?: string;
@@ -86,7 +108,7 @@ export async function withCoreSession<T>(operation: (call: CoreCall) => Promise<
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 10000) throw failure('invalid session deadline');
   let input: Writable | undefined, output: Readable | undefined, cleanup: (() => void) | undefined;
   let closed = false, fatal: Error | undefined, mutationAttempted = false;
-  let pending: { id: string; method: string; resolve: (value: any) => void; reject: (error: Error) => void } | undefined;
+  let pending: { id: string; method: string; mutated: boolean; resolve: (value: any) => void; reject: (error: Error) => void } | undefined;
   let rejectSession!: (error: Error) => void;
   const failed = new Promise<never>((_, reject) => { rejectSession = reject; });
   const close = () => {
@@ -116,7 +138,7 @@ export async function withCoreSession<T>(operation: (call: CoreCall) => Promise<
     catch { fail('invalid API request'); return Promise.reject(fatal); }
     if (Buffer.byteLength(request) > MAX_BYTES) { fail('API request exceeded limit'); return Promise.reject(fatal); }
     return new Promise((resolve, reject) => {
-      pending = { id, method, resolve, reject };
+      pending = { id, method, mutated: mutationAttempted, resolve, reject };
       if (!READ_METHODS.has(method)) mutationAttempted = true;
       try { input!.write(request, error => { if (error) fail('API request transport failed'); }); }
       catch { fail('API request transport failed'); }
@@ -166,6 +188,14 @@ export async function withCoreSession<T>(operation: (call: CoreCall) => Promise<
       let message: any;
       try { message = JSON.parse(line); } catch { return fail('invalid API response'); }
       if (!object(message) || !pending || message.id !== pending.id) return fail('uncorrelated API response');
+      if (pending.method === 'doc.set' && message.jsonrpc === '2.0' && !Object.hasOwn(message, 'result') &&
+          message.error?.code === -32000 && message.error.data?.kind === 'conflict') {
+        // A complete, correlated refusal: the connection is still in step and this
+        // request changed nothing, so it does not count as an attempted mutation.
+        const refused = pending; pending = undefined;
+        mutationAttempted = refused.mutated;
+        return refused.reject(new CoreConflictError());
+      }
       if (message.jsonrpc !== '2.0' || Object.hasOwn(message, 'error') || !Object.hasOwn(message, 'result')) {
         const code = Number.isSafeInteger(message.error?.code) ? `; RPC code ${message.error.code}` : '';
         // Server messages/data may echo credentials or request payloads. Keep only
@@ -282,6 +312,9 @@ export async function renameCoreTab(terminal: string, name: string, call?: CoreC
   // Default production rename is one operation, never a chain of reconnecting calls.
   // An injected call remains supported for tests or an enclosing withCoreSession.
   if (!call || call === coreCall) return withCoreSession(session => renameCoreTab(terminal, name, session));
+  return retryCoreConflict(() => renameCoreTabOnce(terminal, name, call));
+}
+async function renameCoreTabOnce(terminal: string, name: string, call: CoreCall): Promise<void> {
   const record = await call('terminal.get', { terminal });
   if (record?.address !== terminal || record.state !== 'live' || !Number.isSafeInteger(record.created_ms) || record.created_ms <= 0) throw failure('worker terminal identity is not live');
   const snapshot = await call('doc.get', { name: 'herdr-app' });

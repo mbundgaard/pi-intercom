@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { preflightCoreWorkerLayout, attachCoreWorkerLayout, CoreWorkerLayoutUncertainError } from '../dist/core-worker-layout.js';
-import { renameCoreTab } from '../dist/herdr-core.js';
+import { CORE_CONFLICT_ATTEMPTS, CoreConflictError, renameCoreTab } from '../dist/herdr-core.js';
 
 const request = { caller: 't1', cwd: '/project', workspaceRoot: '/project', platform: 'linux' };
 const layout = () => ({
@@ -210,13 +210,52 @@ test('late worker replacement before CAS is detected', async () => {
   assert.deepEqual(mutations(f), []);
 });
 
-test('CAS conflict, transport failure and malformed acknowledgment are never retried or labeled', async () => {
-  for (const mode of ['conflict', 'disconnect-after-write', 'missing-version', 'old-version']) {
+test('a lost compare-and-set appends to the fresh document, keeps the other writer and labels once', async () => {
+  const { f, ticket, created } = await prepared(); const refused = [];
+  const other = () => ({ id: `tbother${refused.length}`, name: 'Other worker', root: { id: `tbother${refused.length}`, type: 'row', children: [{ id: `pother${refused.length}`, type: 'block', content: { terminal: `t9${refused.length}` } }] } });
+  const result = await attachCoreWorkerLayout(ticket, created, async (method, params) => {
+    if (method !== 'doc.set' || refused.length >= 2) return f.call(method, params);
+    refused.push(structuredClone(params));
+    f.value.spaces[0].tabs.push(other()); f.version++; // Another launch attached first.
+    throw new CoreConflictError();
+  });
+  assert.deepEqual(refused.map(p => [p.version, p.value.spaces[0].tabs.length]), [[3, 2], [4, 3]]);
+  assert.deepEqual(mutations(f).map(c => c.method), ['doc.set', 'terminal.label']);
+  assert.equal(mutations(f)[0].params.version, 5);
+  assert.deepEqual(f.value.spaces[0].tabs.map(t => t.name), ['Coordinator', 'Other worker', 'Other worker', 'Intercom (anonymous)']);
+  assert.equal(result.tab, f.value.spaces[0].tabs[3].id); assert.equal(result.version, 6);
+  // A refused attempt's generated identities are discarded with its document.
+  assert.equal(new Set([result.tab, ...refused.map(p => p.value.spaces[0].tabs.at(-1).id)]).size, 3);
+  assert.deepEqual(f.worker.labels, { custom: 'keep', 'herdr.space': 'sp1', 'herdr.tab': result.tab });
+});
+
+test('conflict retries are bounded; a placement found on re-read is never duplicated', async () => {
+  const { f, ticket, created } = await prepared(); let writes = 0;
+  await uncertain(attachCoreWorkerLayout(ticket, created, async (method, params) => {
+    if (method !== 'doc.set') return f.call(method, params);
+    writes++; f.value.spaces[0].name = `edit ${writes}`; f.version++;
+    throw new CoreConflictError();
+  }));
+  assert.equal(writes, CORE_CONFLICT_ATTEMPTS);
+  assert.deepEqual(mutations(f), []); assert.equal(f.value.spaces[0].tabs.length, 1);
+  const again = await prepared(); writes = 0;
+  await uncertain(attachCoreWorkerLayout(again.ticket, again.created, async (method, params) => {
+    if (method !== 'doc.set') return again.f.call(method, params);
+    writes++; await again.f.call(method, params); // The write landed, yet a refusal is reported.
+    throw new CoreConflictError();
+  }));
+  assert.equal(writes, 1);
+  assert.equal(again.f.value.spaces[0].tabs.length, 2);
+  assert.equal(again.f.calls.some(c => c.method === 'terminal.label'), false);
+});
+
+test('unclassified rejection, transport failure and malformed acknowledgment are never retried or labeled', async () => {
+  for (const mode of ['rejected', 'disconnect-after-write', 'missing-version', 'old-version']) {
     const { f, ticket, created } = await prepared(); let writes = 0;
     const call = async (method, params) => {
       if (method !== 'doc.set') return f.call(method, params);
       writes++;
-      if (mode === 'conflict') throw new Error('conflict');
+      if (mode === 'rejected') throw new Error('conflict');
       await f.call(method, params);
       if (mode === 'disconnect-after-write') throw new Error('disconnected');
       return mode === 'missing-version' ? {} : { version: params.version };

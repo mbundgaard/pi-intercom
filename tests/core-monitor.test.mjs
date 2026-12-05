@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { ensureCoreMonitorPane, closeCoreMonitorPane } from '../dist/core-monitor.js';
+import { CORE_CONFLICT_ATTEMPTS, CoreConflictError } from '../dist/herdr-core.js';
 
 const clone = structuredClone;
 const scopeLabel = 'pi-intercom.monitor.scope';
@@ -280,10 +281,51 @@ test('lost terminal.run response is persistently fenced, even when a terminal wa
   await assert.rejects(ensureCoreMonitorPane(f.options), /partial launch/); assert.deepEqual(f.mutations(), []);
 });
 
-test('CAS conflict, malformed acknowledgment and lost success are never retried', async t => {
-  for (const mode of ['conflict', 'malformed', 'lost']) {
+// Another writer lands first: the core refuses our doc.set and nothing of ours is stored.
+const contend = (f, rounds) => {
+  let lost = 0;
+  f.before = method => {
+    if (method !== 'doc.set' || lost >= rounds) return;
+    f.value.metadata.concurrent = ++lost; f.value.spaces[0].tabs[1].name = `Renamed ${lost}`; f.version++;
+    throw new CoreConflictError();
+  };
+};
+test('a lost compare-and-set on open or close is redone from a fresh document and keeps the other change', async t => {
+  for (const placement of ['coordinator-tab', 'new-tab']) {
+    const f = await fixture(t); f.options.placement = placement;
+    contend(f, 2);
+    const opened = await ensureCoreMonitorPane(f.options);
+    assert.deepEqual(f.calls.filter(c => c.method === 'doc.set').map(c => [c.params.version, c.params.value.metadata.concurrent]), [[5, undefined], [6, 1], [7, 2]]);
+    assert.equal(f.calls.filter(c => c.method === 'terminal.run').length, 1);
+    assert.equal((await f.ledger()).stage, 'submitted');
+    assert.equal(f.value.spaces[0].tabs[1].name, 'Renamed 2');
+    assert.equal(JSON.stringify(f.value).split(`"${opened.pane}"`).length - 1, 1);
+    f.calls.length = 0; contend(f, 2);
+    await closeCoreMonitorPane(f.options);
+    assert.deepEqual(f.mutations().map(c => c.method), ['terminal.kill', 'doc.set', 'doc.set', 'doc.set']);
+    assert.equal((await f.ledger()).stage, 'closed');
+    const expected = layout(); expected.metadata.concurrent = 2; expected.spaces[0].tabs[1].name = 'Renamed 2';
+    assert.deepEqual(f.value, expected);
+  }
+});
+
+test('conflict retries on open and close are bounded and keep their fences', async t => {
+  const f = await fixture(t); contend(f, Infinity);
+  await assert.rejects(ensureCoreMonitorPane(f.options), /changed concurrently.*Terminal t9 may remain/);
+  assert.equal(f.calls.filter(c => c.method === 'doc.set').length, CORE_CONFLICT_ATTEMPTS);
+  assert.equal(f.calls.filter(c => c.method === 'terminal.run').length, 1);
+  assert.equal((await f.ledger()).stage, 'attach_pending');
+  const g = await fixture(t); await ensureCoreMonitorPane(g.options); g.calls.length = 0; contend(g, Infinity);
+  await assert.rejects(closeCoreMonitorPane(g.options), /changed concurrently/);
+  assert.equal(g.calls.filter(c => c.method === 'doc.set').length, CORE_CONFLICT_ATTEMPTS);
+  assert.equal(g.calls.filter(c => c.method === 'terminal.kill').length, 1);
+  assert.equal((await g.ledger()).stage, 'close_pending');
+});
+
+test('unclassified rejection, malformed acknowledgment and lost success are never retried', async t => {
+  for (const mode of ['rejected', 'malformed', 'lost']) {
     const f = await fixture(t);
-    if (mode === 'conflict') f.before = method => { if (method === 'doc.set') throw new Error('conflict'); };
+    if (mode === 'rejected') f.before = method => { if (method === 'doc.set') throw new Error('conflict'); };
     else f.after = (method, _params, result) => { if (method === 'doc.set') { if (mode === 'lost') throw new Error('lost acknowledgment'); result.version = null; } };
     await assert.rejects(ensureCoreMonitorPane(f.options));
     assert.equal((await f.ledger()).stage, 'attach_pending');
