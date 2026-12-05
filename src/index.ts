@@ -2,13 +2,14 @@ import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Type, type TSchema } from 'typebox';
-import { getAgentDir, SessionManager, SettingsManager, truncateHead, withFileMutationQueue, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { CONFIG_DIR_NAME, getAgentDir, SessionManager, SettingsManager, truncateHead, withFileMutationQueue, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { ConfigStore } from './config.js';
 import { Intercom, UNSUPPORTED_CANCELLATION } from './runtime.js';
 import { launchers } from './launcher.js';
 import { ensureMonitorPane, closeMonitorPane } from './monitor-launcher.js';
 import { createActivityTracker } from './activity.js';
 import { createCloseProvider } from './pane-close.js';
+import { updateOperations } from './update.js';
 import { SUBJECT_MAX } from './subject.js';
 
 const to = Type.Object({ to: Type.String({ minLength: 1, maxLength: 128 }) });
@@ -52,7 +53,20 @@ class PiConfigStore extends ConfigStore {
     return withFileMutationQueue(this.file, () => super.update(id, mutate, assertValid));
   }
 }
+const RULES_FILES = ['rules.md', 'rules-worktrees.md', 'rules-shared-folder.md'] as const;
+/**
+ * Read all three packaged rules files once. A later package update replaces the files on disk
+ * while this code keeps running, so a session keeps the rules of the version it loaded until it
+ * is reloaded. All three, because the workspace mode can change while running. Never rejects:
+ * an unreadable file is simply absent, and stays absent until the extension is loaded again.
+ */
+export async function readPackagedRules(read: (file: string) => Promise<string> = file => readFile(new URL(`../${file}`, import.meta.url), 'utf8')): Promise<Map<string, string>> {
+  const rules = new Map<string, string>();
+  await Promise.all(RULES_FILES.map(async file => { try { rules.set(file, await read(file)); } catch { /* Reported as NOT READY when needed. */ } }));
+  return rules;
+}
 export default function intercomExtension(pi: ExtensionAPI): void {
+  const packagedRules = readPackagedRules();
   pi.registerFlag('intercom-root', {
     type: 'string',
     description: 'Explicit Intercom root must equal this session cwd; parent configuration is never allowed, even with this flag.',
@@ -154,6 +168,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
       notify: text => ctx.ui.notify(text, 'info'),
     }, {
       launch: launcher.launch, store: root => new PiConfigStore(root), workspaceRoot, requireExistingConfig: !activate,
+      update: updateOperations(getAgentDir(), CONFIG_DIR_NAME),
       monitor: {
         open: request => ensureMonitorPane({ ...request,
           script: fileURLToPath(new URL('../dist/monitor.js', import.meta.url)),
@@ -262,9 +277,9 @@ export default function intercomExtension(pi: ExtensionAPI): void {
     let files: string[];
     try { files = ['rules.md', `rules-${await current.workspaceMode()}.md`]; }
     catch (error) { return { systemPrompt: event.systemPrompt + `\n\nIntercom NOT READY: ${error instanceof Error ? error.message : 'workspace mode detection failed'}\nReport the problem and do not continue assigned work until it is resolved.` }; }
-    let rules: string;
-    try { rules = (await Promise.all(files.map(file => readFile(new URL(`../${file}`, import.meta.url), 'utf8')))).join('\n'); }
-    catch { return { systemPrompt: event.systemPrompt + `\n\nIntercom NOT READY: packaged ${files.join(' or ')} is unavailable. Report the problem and do not continue assigned work until the installation is repaired.` }; }
+    const loaded = await packagedRules, parts = files.map(file => loaded.get(file));
+    if (parts.includes(undefined)) return { systemPrompt: event.systemPrompt + `\n\nIntercom NOT READY: packaged ${files.join(' or ')} is unavailable. Report the problem and do not continue assigned work until the installation is repaired.` };
+    const rules = parts.join('\n');
     if (runtime !== current || generation !== started) return;
     const instructions = await current.beforeRunInstructions();
     if (runtime !== current || generation !== started) return;

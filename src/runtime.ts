@@ -10,6 +10,7 @@ import { workerStatusPage } from './worker-status.js';
 import { probeWorker, probeWorkers } from './connections.js';
 import { HandoffWorkflow, HANDOFF_KINDS, fencedClose, type CloseProvider, type HandoffKind } from './handoff.js';
 
+import { checkDue, newer, UPDATE_SOURCE, type UpdateOperations } from './update.js';
 import { detectWorkspaceMode, sameResponsibility, validateWorkerWorkspace, type WorkerWorkspace } from './workspace.js';
 import { SUBJECT_MAX, validSubject } from './subject.js';
 
@@ -58,6 +59,8 @@ export interface RuntimeOptions {
   validateWorkspace?: typeof validateWorkerWorkspace;
   /** Test seam to pin the workspace mode; production inspects the project folder on every check. */
   detectWorkspaceMode?: typeof detectWorkspaceMode;
+  /** Daily release check after a coordinator send. Absent means no check. */
+  update?: UpdateOperations;
 }
 export class Intercom {
   store!: ConfigStore;
@@ -77,6 +80,8 @@ export class Intercom {
   private probeController = new AbortController();
   private resumeFences = new Map<string, { inFlight: boolean; submitted: boolean; announced: boolean }>();
   private handoff?: HandoffWorkflow;
+  /** At most one release check in flight per session. */
+  private updateCheck?: Promise<void>;
   /** Worker only: the coordinator sent work and has heard nothing back since. */
   private owesCoordinator = false;
   workerStarted(): void { this.handoff?.workerStarted(); }
@@ -214,6 +219,7 @@ export class Intercom {
     this.active = false; this.generation++;
     this.probeController.abort();
     this.handoff?.dispose(); this.handoff = undefined;
+    this.updateCheck = undefined;
     this.owesCoordinator = false;
     const endpoint = this.endpoint; this.endpoint = undefined;
     this.responsibility = undefined;
@@ -582,6 +588,8 @@ export class Intercom {
       if (this.handoff?.workerClosing || fencedClose(me.closeJob) || this.handoff?.isClosing(recipient.sessionId) || fencedClose(recipient.closeJob)) fail('worker close is active or uncertain; new Intercom work is fenced');
       await this.transmit(args.to as string, 'message', { message: args.message }, { subject });
       if (recipient.coordinator) this.owesCoordinator = false;
+      // The message is handed off. The daily check runs on its own and never changes this result.
+      if (me.coordinator) this.startUpdateCheck(config.lastUpdateCheck);
       return { accepted: true, completion: 'not awaited' };
     }
     requireCoordinator(config, id);
@@ -715,6 +723,46 @@ export class Intercom {
       return { removed: true, processStopped: false, sessionDeleted: false };
     }
     fail(`unknown operation ${operation}`);
+  }
+  private startUpdateCheck(last: string | undefined): void {
+    const update = this.options.update;
+    if (!update || this.updateCheck) return;
+    let now: number;
+    try { now = (update.now ?? Date.now)(); if (!checkDue(last, now)) return; } catch { return; }
+    const check: Promise<void> = this.checkForUpdate(update, now).catch(() => { /* Silent: next attempt in the next daily window. */ })
+      .finally(() => { if (this.updateCheck === check) this.updateCheck = undefined; });
+    this.updateCheck = check;
+  }
+  /** Notices go to the Pi UI only. Nothing is delivered to the model's conversation. */
+  private async checkForUpdate(update: UpdateOperations, now: number): Promise<void> {
+    const assertValid = this.validity(), id = this.id(), root = this.store.root;
+    if (!await update.managed(root)) return;
+    assertValid();
+    // Record the attempt before checking, inside the serialized config update: an offline
+    // machine tries once a day, and a second check that raced this one stops here.
+    await this.store.update(id, config => {
+      if (!checkDue(config.lastUpdateCheck, now)) fail('update check is not due');
+      config.lastUpdateCheck = new Date(now).toISOString();
+    }, assertValid);
+    assertValid();
+    const latest = await update.latest();
+    assertValid();
+    if (!newer(latest, update.current)) return;
+    let installed = await update.installed();
+    assertValid();
+    if (newer(latest, installed)) {
+      try { await update.install(root); }
+      catch {
+        assertValid();
+        this.host.notify(`Intercom ${latest} is available but could not be installed automatically. Run \`pi update ${UPDATE_SOURCE}\` yourself, then Pi /reload in every session.`);
+        return;
+      }
+      installed = await update.installed();
+      assertValid();
+    }
+    // A pinned version or an unchanged folder is neither an install nor a failure.
+    if (!newer(installed, update.current)) return;
+    this.host.notify(`Intercom ${installed} is installed; this session still runs ${update.current}. Run Pi /reload in every session, coordinator and workers, and reopen the worker overview.`);
   }
   private async launchObserved(request: LaunchRequest): Promise<unknown> {
     const record = this.captureObserver();

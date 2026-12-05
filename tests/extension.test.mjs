@@ -2,7 +2,9 @@ import test from 'node:test';
 import { workspaceFields, createGitWorkspace, git } from './workspace-fixture.mjs';
 import { logWritersClosed } from './log-teardown.mjs';
 import assert from 'node:assert/strict';
-import extension from '../dist/index.js';
+import extension, { readPackagedRules } from '../dist/index.js';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { AgentSession } from '@earendil-works/pi-coding-agent';
 import { mkdtemp, mkdir, rm, access, writeFile, readFile, realpath } from 'node:fs/promises';
 import { Server } from 'node:net';
@@ -460,6 +462,80 @@ test('a project folder outside any repository gets the shared-folder rules; git 
   assert.ok(!prompt.includes(sharedFolder));
   assert.match(prompt, /NOT READY.*requires worktree and branch/);
   assert.doesNotMatch(prompt, /Identity: Builder|you work directly/);
+});
+
+// Replace what the extension's file reads return, without touching the packaged files that other test processes read.
+function interceptRulesReads(t, answer) {
+  const original = fsPromises.readFile, reads = [];
+  fsPromises.readFile = function (file, ...rest) {
+    const name = /(rules(?:-[a-z-]+)?\.md)$/.exec(String(file))?.[1];
+    if (!name) return original.call(this, file, ...rest);
+    reads.push(name);
+    return answer(name) ?? original.call(this, file, ...rest);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fsPromises.readFile = original; syncBuiltinESMExports(); });
+  const packaged = name => original.call(fsPromises, new URL(`../${name}`, import.meta.url), 'utf8');
+  return { reads, packaged };
+}
+
+test('rules are read once when the extension loads; files replaced on disk afterwards do not reach a session that has not reloaded', supportedHost, async t => {
+  let replaced = false;
+  const { reads, packaged } = interceptRulesReads(t, name => replaced ? Promise.resolve(`# Rules of a newer version (${name})\n`) : undefined);
+  const [common, worktrees, sharedFolder] = await Promise.all(['rules.md', 'rules-worktrees.md', 'rules-shared-folder.md'].map(packaged));
+  const a = await adapter(t, { repository: false }); await a.start();
+  const first = (await a.prompt()).systemPrompt;
+  assert.equal(first.split(`${common}\n${sharedFolder}`).length, 2);
+  assert.deepEqual([...reads].sort(), ['rules-shared-folder.md', 'rules-worktrees.md', 'rules.md'], 'all three, once, whatever the current mode');
+
+  // A package update replaces the files while this session keeps running its old code.
+  replaced = true;
+  for (let run = 0; run < 3; run++) assert.equal((await a.prompt()).systemPrompt, first);
+  // The mode can change while running: the other mode's rules also come from what was loaded.
+  await git(a.root, 'init', '--initial-branch=main');
+  const flipped = (await a.prompt()).systemPrompt;
+  assert.equal(flipped.split(`${common}\n${worktrees}`).length, 2);
+  assert.doesNotMatch(flipped, /Rules of a newer version/);
+  await a.events.get('session_shutdown')(); await a.start();
+  assert.doesNotMatch((await a.prompt()).systemPrompt, /Rules of a newer version/, 'a new session in the same loaded extension keeps them too');
+  assert.equal(reads.length, 3, 'never read again');
+
+  // Loading the extension again, as Pi /reload does, reads the files that are on disk now.
+  const reloaded = await adapter(t, { repository: false }); await reloaded.start();
+  const next = (await reloaded.prompt()).systemPrompt;
+  assert.ok(next.includes('# Rules of a newer version (rules.md)\n\n# Rules of a newer version (rules-shared-folder.md)\n'));
+  assert.equal(reads.length, 6);
+});
+
+test('an unreadable packaged rules file keeps the session NOT READY, only in the mode that needs it', supportedHost, async t => {
+  interceptRulesReads(t, name => name === 'rules-worktrees.md' ? Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })) : undefined);
+  const a = await adapter(t); await a.start();
+  for (let run = 0; run < 2; run++) {
+    const prompt = (await a.prompt()).systemPrompt;
+    assert.match(prompt, /^Original system prompt\n\nIntercom NOT READY: packaged rules\.md or rules-worktrees\.md is unavailable\. Report the problem and do not continue assigned work until the installation is repaired\.$/);
+  }
+  const shared = await adapter(t, { repository: false }); await shared.start();
+  assert.match((await shared.prompt()).systemPrompt, /Identity: Coordinator/);
+  const loaded = await readPackagedRules(async file => { if (file === 'rules.md') throw new Error('unreadable'); return `text of ${file}`; });
+  assert.deepEqual([...loaded], [['rules-worktrees.md', 'text of rules-worktrees.md'], ['rules-shared-folder.md', 'text of rules-shared-folder.md']]);
+});
+
+test('the real update wiring never checks, writes or installs when the extension runs from a source checkout', supportedHost, async t => {
+  // This test process loads the extension from the repository, exactly as a source checkout does.
+  const originalFetch = globalThis.fetch, requests = [];
+  globalThis.fetch = async (...args) => { requests.push(args); throw new Error('no test may reach the network'); };
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const a = await adapter(t); await a.start();
+  const notices = a.notices.length;
+  for (let i = 0; i < 2; i++) {
+    const result = JSON.parse((await a.invoke('send', { to: 'Coordinator', subject: 'Test subject', message: `Message ${i}` })).content[0].text);
+    assert.deepEqual(result, { accepted: true, completion: 'not awaited' });
+  }
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.deepEqual(requests, []);
+  assert.equal((await new ConfigStore(a.root).read()).lastUpdateCheck, undefined);
+  assert.equal(a.notices.length, notices);
+  assert.equal(a.messages.length, 2);
 });
 
 test('adapter startup is passive, adds responsibility, routes idle/steering and replaces session listener', supportedHost, async t => {

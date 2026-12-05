@@ -32,7 +32,11 @@ export function validateModels(value: unknown): asserts value is ModelSettings {
     }
   }
 }
-export interface Config { version: 1; multiplexer: 'herdr' | 'none'; agents: Agent[]; monitor?: MonitorSettings; models?: ModelSettings }
+export interface Config {
+  version: 1; multiplexer: 'herdr' | 'none'; agents: Agent[]; monitor?: MonitorSettings; models?: ModelSettings;
+  /** ISO time of the last attempt to check for a newer release. Absent means never checked. */
+  lastUpdateCheck?: string;
+}
 export function monitorSettings(config: Config): MonitorSettings {
   return config.monitor ? { ...config.monitor } : { autoOpen: true, placement: 'coordinator-tab' };
 }
@@ -74,6 +78,10 @@ export function validateConfig(value: unknown): Config {
   if (!c || c.version !== 1 || !['herdr', 'none'].includes(c.multiplexer) || !Array.isArray(c.agents)) fail('invalid config schema/version');
   if (c.monitor !== undefined) validateMonitorSettings(c.monitor);
   if (c.models !== undefined) validateModels(c.models);
+  if (c.lastUpdateCheck !== undefined) {
+    const time = typeof c.lastUpdateCheck === 'string' ? Date.parse(c.lastUpdateCheck) : NaN;
+    if (!Number.isFinite(time) || new Date(time).toISOString() !== c.lastUpdateCheck) fail('invalid lastUpdateCheck');
+  }
   const names = new Set<string>(), ids = new Set<string>();
   for (const a of c.agents) {
     if (!a || typeof a.coordinator !== 'boolean') fail('invalid agent');

@@ -86,6 +86,17 @@ For the exact steps and tool contracts, see [Explicit workflow](#explicit-workfl
 
 The 0.1.2 update/reload and subsequent worker creation were observed live; comprehensive reload/session-replacement lifecycle coverage remains pending.
 
+### Daily update check
+
+When the coordinator sends a message with `intercom_send` and the last check is more than 24 hours old, Intercom checks in the background whether a newer release exists. The send itself is never delayed, failed or changed by the check. There are no settings for this.
+
+- **What triggers it:** only a coordinator `intercom_send`. The time of the last attempt is stored as `lastUpdateCheck` in `.pi-intercom/config.json`. It is written before the check, so an offline machine tries once a day, not on every send.
+- **What it contacts:** one request to `registry.npmjs.org` for the latest published version of `@comput/pi-intercom`, at most once a day per project. A failed, slow or unusable answer ends the check silently.
+- **What it installs:** only a strictly newer version, and only this package. It runs the running Pi's own `pi update npm:@comput/pi-intercom` once, in the project folder, with no shell, no retry and a three-minute limit. Pi needs its npm command for that (`npm` on the PATH of the Pi process, or Pi's `npmCommand` setting). A pinned version is left as it is.
+- **It never reloads.** After an install, one notice in the coordinator's Pi UI names the installed version and asks you to run Pi `/reload` in every session, coordinator and workers, and to reopen the worker overview. If the install fails, one notice names the version and the command to run yourself. Nothing is added to the model's conversation, and workers are not notified.
+- **Source checkouts are skipped.** The check runs only when the extension is loaded from the folder Pi installs npm packages into (`npm/node_modules` under Pi's agent folder, or under the project's `.pi` folder). A session loaded from a local path, `-e` or a source checkout never checks, writes the timestamp or installs.
+- **Unreloaded sessions keep their rules.** The packaged rules files are read once when the extension loads, so a session uses the rules of the version it is running until it is reloaded.
+
 ### Install from source
 
 To develop or run a source checkout, build and register it:
@@ -127,7 +138,7 @@ Existing workers restore responsibility by session ID, bind their saved port or,
 
 ## Worker workspaces and operational rules
 
-The packaged rules files are the single source of Intercom operating instructions: [`rules.md`](rules.md) holds the rules common to every project, and [`rules-worktrees.md`](rules-worktrees.md) or [`rules-shared-folder.md`](rules-shared-folder.md) holds the rules for the project's [workspace mode](#workspace-modes). The extension injects `rules.md` plus the one file for the detected mode through `before_agent_start`, alongside the session's identity and loaded configuration. If the mode cannot be determined or a rules file cannot be read, the session receives **NOT READY** instructions instead. It is supplied before each agent run, **not with each tool call or message**. An incoming steering message during an existing run does not trigger another check. Inactive projects receive no Intercom instructions.
+The packaged rules files are the single source of Intercom operating instructions: [`rules.md`](rules.md) holds the rules common to every project, and [`rules-worktrees.md`](rules-worktrees.md) or [`rules-shared-folder.md`](rules-shared-folder.md) holds the rules for the project's [workspace mode](#workspace-modes). The extension injects `rules.md` plus the one file for the detected mode through `before_agent_start`, alongside the session's identity and loaded configuration. The three files are read once when the extension loads, not from disk before each run, so a package update cannot change the rules of a session that has not reloaded. If the mode cannot be determined or a rules file could not be read, the session receives **NOT READY** instructions instead. It is supplied before each agent run, **not with each tool call or message**. An incoming steering message during an existing run does not trigger another check. Inactive projects receive no Intercom instructions.
 
 ### Workspace modes
 
@@ -228,6 +239,8 @@ Shared, source-controlled file: `<root>/.pi-intercom/config.json`. Do not ignore
   }]
 }
 ```
+
+The optional top-level `lastUpdateCheck` is the ISO time of the last [daily update check](#daily-update-check) attempt; a config without it has never been checked.
 
 Legacy coordinator-only `dashboardPort` values are accepted for migration, but the browser dashboard has been retired in 0.4.1. Coordinator startup removes this field through the guarded config-write path. `intercom_list` returns the saved roster without `dashboardPort` or `dashboardUrl`; it does not probe live availability. The agent messaging `port` is unchanged.
 
@@ -417,6 +430,8 @@ The tag-only workflow is a source change for future releases; historical tags re
 - Opening the worker overview no longer gets stuck when the Herdr layout changes at the same moment. Before creating the monitor terminal, Intercom reads the layout twice; a change in between (a worker tab renamed, the app saving its layout) used to fail the open and leave a `run_pending` record that made every later open answer "partial launch (run_pending); inspect manually". Now the open starts again from a fresh read, up to four attempts, and any failure before the terminal has been requested removes the record it saved, so the next open starts clean. Records that fence a possible creation (a lost answer to the terminal request, a failed attachment) are unchanged and still need inspection. A `run_pending` record left by 0.14.0 or earlier is not cleared automatically, because it cannot be told apart from a lost answer; it still needs the manual inspection described under "Standalone terminal status monitor".
 - `intercom_close_worker` now completes on the current Herdr core. It was refused on every core without remote machines: the core leaves `machines` out of its terminal list when none has been added, and Intercom required an explicit empty list. When the key is absent Intercom now asks the core's own machine list and closes only if that reports none. A core with any other machine added, connected or not, is still refused, as is an inventory that left finished terminals out.
 - Worker close no longer refuses because of a finished terminal whose parent has been removed from the core's history. Such a record cannot be a live descendant of the worker. A live terminal with a removed parent still refuses the close.
+- Daily update check: when the coordinator sends a message and the last check is more than 24 hours old, Intercom asks `registry.npmjs.org` for the latest release and, if it is newer, installs it with Pi's own `pi update npm:@comput/pi-intercom`. It then shows one notice asking you to run Pi `/reload` in every session; it never reloads by itself and adds nothing to the conversation. Sessions loaded from a local path or source checkout are skipped. See [Daily update check](#daily-update-check).
+- The packaged rules files are read once when the extension loads instead of before every run, so a session keeps the rules of the version it is running until it is reloaded.
 
 ### 0.14.0 — shared-folder mode, message subjects and a plain monitor
 
