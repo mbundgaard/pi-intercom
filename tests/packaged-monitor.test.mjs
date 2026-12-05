@@ -45,7 +45,7 @@ test('packed standalone monitor imports without Pi host peers', { timeout: 30000
       '--pack-destination', temporary], repository, 60000).stdout);
     assert.equal(packed.length, 1);
     const paths = packed[0].files.map(file => file.path.replaceAll('\\', '/'));
-    for (const required of ['dist/monitor.js', 'dist/monitor-view.js', 'rules.md', 'src/workspace.ts', 'dist/workspace.js']) {
+    for (const required of ['dist/monitor.js', 'dist/monitor-view.js', 'rules.md', 'rules-worktrees.md', 'rules-shared-folder.md', 'src/workspace.ts', 'dist/workspace.js']) {
       assert.ok(paths.includes(required), `Tarball missing ${required}; build before running this test`);
     }
     for (const entry of paths) {
@@ -74,7 +74,9 @@ test('packed standalone monitor imports without Pi host peers', { timeout: 30000
         assert.throws(() => require.resolve(peer), { code: 'MODULE_NOT_FOUND' }, peer + ' unexpectedly resolves');
       }
       assert.ok(require.resolve('pi-intercom-tui'));
-      assert.match(readFileSync(path.join(installed, 'rules.md'), 'utf8'), /Change files only in your configured worktree/);
+      assert.match(readFileSync(path.join(installed, 'rules.md'), 'utf8'), /# Pi Intercom operating rules/);
+      assert.match(readFileSync(path.join(installed, 'rules-worktrees.md'), 'utf8'), /Change files only in your configured worktree/);
+      assert.match(readFileSync(path.join(installed, 'rules-shared-folder.md'), 'utf8'), /All sessions edit the same folder/);
       const monitor = await import(pathToFileURL(path.join(installed, 'dist/monitor.js')).href);
       const view = await import(pathToFileURL(path.join(installed, 'dist/monitor-view.js')).href);
       assert.equal(typeof monitor.createMonitor, 'function');

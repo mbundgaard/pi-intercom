@@ -12,7 +12,7 @@ export interface Agent {
   /** Legacy browser dashboard field, accepted for migration only; removed at coordinator startup. */
   dashboardPort?: number;
   projectDirectory: string;
-  /** Worker-only. Optional on disk solely so legacy entries can be migrated. */
+  /** Worker-only. Required in worktrees mode (absent only on legacy entries); never present in shared-folder mode. */
   worktree?: string;
   branch?: string;
   handoff?: Handoff;
@@ -57,6 +57,13 @@ export function workspaceField(value: unknown, field: 'worktree' | 'branch'): as
 export function requireWorkspace(agent: Pick<Agent, 'worktree' | 'branch'>): asserts agent is { worktree: string; branch: string } {
   if (agent.worktree === undefined || agent.branch === undefined) fail('worker requires worktree and branch; reconfigure before reload or resume');
   workspaceField(agent.worktree, 'worktree'); workspaceField(agent.branch, 'branch');
+}
+/** Derived from the project folder on every check (see detectWorkspaceMode); never stored or chosen. */
+export type WorkspaceMode = 'worktrees' | 'shared-folder';
+/** Shared-folder mode refuses workspace fields instead of ignoring them: a stale worktree must never fall back to the project folder. */
+export function requireWorkspaceFor(mode: WorkspaceMode, agent: Pick<Agent, 'worktree' | 'branch'>): void {
+  if (mode === 'worktrees') return requireWorkspace(agent);
+  if (agent.worktree !== undefined || agent.branch !== undefined) fail('the project folder is not inside a Git repository, so workers share it and cannot have a worktree or branch; configure the worker without them');
 }
 export function relativeDirectory(value: unknown): asserts value is string {
   text(value, 'projectDirectory');
@@ -247,14 +254,14 @@ export class ConfigStore {
     });
     this.tail = operation.catch(() => {}); return operation;
   }
-  async configure(id: string, values: Omit<Agent, 'coordinator'>, assertValid: () => void = () => {}, checkPrevious?: (previous: Agent | undefined) => void): Promise<Config> {
+  async configure(id: string, values: Omit<Agent, 'coordinator'>, assertValid: () => void = () => {}, checkPrevious?: (previous: Agent | undefined) => void, mode: WorkspaceMode = 'worktrees'): Promise<Config> {
     return this.update(id, async c => {
       if (values.sessionId === coordinator(c).sessionId) fail('cannot configure coordinator as worker');
       checkPrevious?.(c.agents.find(a => a.sessionId === values.sessionId));
       for (const field of ['sessionId', 'name', 'description', 'projectDirectory'] as const) {
         if (typeof values[field] === 'string' && /^none$/i.test(values[field].trim())) fail(`invalid ${field}`);
       }
-      requireWorkspace(values);
+      requireWorkspaceFor(mode, values); // Shared-folder entries are stored without either field.
       const projectDirectory = await directory(this.root, values.projectDirectory);
       const a: Agent = { sessionId: values.sessionId, name: values.name, description: values.description, port: values.port, projectDirectory, worktree: values.worktree, branch: values.branch, coordinator: false };
       const index = c.agents.findIndex(old => old.sessionId === a.sessionId);

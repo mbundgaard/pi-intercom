@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { workspaceFields, fakeValidateWorkspace } from './workspace-fixture.mjs';
+import { workspaceFields, fakeWorkspace } from './workspace-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -31,7 +31,7 @@ async function fixture(t) {
     const host = { cwd: root, sessionId: () => id, busy: () => false,
       deliver: (text, busy) => messages.push({ text, busy }),
       setName: async name => { names.push(name); }, notify: text => notices.push(text) };
-    const runtime = new Intercom(host, { validateWorkspace: fakeValidateWorkspace, launch: async () => assert.fail('must not launch a process') });
+    const runtime = new Intercom(host, { ...fakeWorkspace, launch: async () => assert.fail('must not launch a process') });
     runtimes.push(runtime); await runtime.start();
     return { runtime, host, messages, notices, names };
   }

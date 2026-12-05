@@ -3,7 +3,7 @@ import { workspaceFields, createGitWorkspace, git } from './workspace-fixture.mj
 import assert from 'node:assert/strict';
 import extension from '../dist/index.js';
 import { AgentSession } from '@earendil-works/pi-coding-agent';
-import { mkdtemp, mkdir, rm, access, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, access, writeFile, readFile, realpath } from 'node:fs/promises';
 import { Server } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -14,9 +14,9 @@ import { listen, send } from '../dist/transport.js';
 import { readObservationSnapshot } from '../dist/snapshot.js';
 
 // These exercise the Windows/Linux adapter, but never construct a Pi host or launch a process.
-async function adapter(t) {
+async function adapter(t, { repository = true } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'intercom-quality-adapter-'));
-  await createGitWorkspace(root);
+  if (repository) await createGitWorkspace(root);
   // Never let a mocked worker use the real host terminal or desktop connection.
   const isolatedKeys = Object.keys(process.env).filter(key => key.startsWith('HC_') || key.startsWith('HERDR_'));
   const inheritedHerdr = new Map(isolatedKeys.map(key => [key, process.env[key]]));
@@ -371,7 +371,10 @@ test('single extension registers all agreed tools without starting resources in 
   assert.deepEqual(Object.keys(tools.get('intercom_close_monitor').parameters.properties), []);
   assert.deepEqual([...events.keys()], ['session_start', 'session_shutdown', 'input', 'agent_start', 'agent_settled', 'message_update', 'tool_execution_start', 'tool_execution_end', 'before_agent_start']);
   const configure = tools.get('intercom_configure_worker');
-  assert.deepEqual([...configure.parameters.required].sort(), ['branch', 'description', 'name', 'port', 'projectDirectory', 'sessionId', 'worktree']);
+  // The workspace mode decides at call time whether worktree/branch are required or refused.
+  assert.deepEqual([...configure.parameters.required].sort(), ['description', 'name', 'port', 'projectDirectory', 'sessionId']);
+  for (const field of ['worktree', 'branch']) assert.equal(configure.parameters.properties[field].minLength, 1);
+  assert.match(configure.description, /Keep name short, ideally one word/);
   assert.match(tools.get('intercom_stop_worker').description, /disabled/);
   assert.match(tools.get('intercom_reload_worker').description, /NOT Pi extension reload/);
   assert.equal(tools.has('intercom_stop_reminders'), false); // No timed context injection.
@@ -396,9 +399,12 @@ test('adapter rejects untrusted/noninteractive startup before creating config', 
 
 test('packaged rules are injected once per run and worker checks are silent until invalid', supportedHost, async t => {
   const a = await adapter(t); await a.start();
-  const rules = await readFile(new URL('../rules.md', import.meta.url), 'utf8');
+  const [common, worktrees, sharedFolder] = await Promise.all(['rules.md', 'rules-worktrees.md', 'rules-shared-folder.md'].map(file => readFile(new URL(`../${file}`, import.meta.url), 'utf8')));
+  const rules = `${common}\n${worktrees}`;
   let prompt = (await a.prompt()).systemPrompt;
   assert.equal(prompt.split(rules).length, 2);
+  assert.ok(!prompt.includes(sharedFolder), 'a repository never receives shared-folder rules');
+  assert.doesNotMatch(prompt, /Workspace mode: shared-folder/, 'worktrees coordinator instructions are unchanged');
   assert.equal(a.events.has('tool_call'), false, 'no file/shell operation blocking');
   await a.invoke('configure_worker', { ...workspaceFields, sessionId: 'rules-worker', name: 'Builder', description: 'Scoped implementation', port: 12346, projectDirectory: '.' });
   a.setId('rules-worker'); await a.start();
@@ -413,6 +419,31 @@ test('packaged rules are injected once per run and worker checks are silent unti
   assert.ok(prompt.includes(rules));
   assert.match(prompt, /NOT READY.*configured branch/);
   assert.doesNotMatch(prompt, /Identity: Builder/);
+});
+
+test('a project folder outside any repository gets the shared-folder rules; git init switches the next run to worktrees rules', supportedHost, async t => {
+  const a = await adapter(t, { repository: false }); await a.start();
+  const root = await realpath(a.root);
+  const [common, worktrees, sharedFolder] = await Promise.all(['rules.md', 'rules-worktrees.md', 'rules-shared-folder.md'].map(file => readFile(new URL(`../${file}`, import.meta.url), 'utf8')));
+  let prompt = (await a.prompt()).systemPrompt;
+  assert.equal(prompt.split(`${common}\n${sharedFolder}`).length, 2);
+  assert.ok(!prompt.includes(worktrees), 'no Git rules outside a repository');
+  assert.match(prompt, /Identity: Coordinator/);
+  assert.match(prompt, /Workspace mode: shared-folder\./);
+  await assert.rejects(a.invoke('configure_worker', { ...workspaceFields, sessionId: 'shared-worker', name: 'Builder', description: 'Scoped implementation', port: 12346, projectDirectory: '.' }), /cannot have a worktree or branch/);
+  await a.invoke('configure_worker', { sessionId: 'shared-worker', name: 'Builder', description: 'Scoped implementation', port: 12346, projectDirectory: '.' });
+  a.setId('shared-worker'); await a.start();
+  prompt = (await a.prompt()).systemPrompt;
+  assert.equal(prompt.split(`${common}\n${sharedFolder}`).length, 2);
+  assert.match(prompt, /Identity: Builder/);
+  assert.ok(prompt.includes(`you work directly in the project folder ${root}.`));
+  assert.doesNotMatch(prompt, /Worktree:|Branch:|NOT READY/);
+  await git(a.root, 'init', '--initial-branch=main');
+  prompt = (await a.prompt()).systemPrompt;
+  assert.equal(prompt.split(`${common}\n${worktrees}`).length, 2);
+  assert.ok(!prompt.includes(sharedFolder));
+  assert.match(prompt, /NOT READY.*requires worktree and branch/);
+  assert.doesNotMatch(prompt, /Identity: Builder|you work directly/);
 });
 
 test('adapter startup is passive, adds responsibility, routes idle/steering and replaces session listener', supportedHost, async t => {

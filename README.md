@@ -116,7 +116,7 @@ The `herdr` launcher selects the new core when `HC_TERMINAL_ID` is present; see 
 
 1. Coordinator calls `intercom_create_worker({projectDirectory:"."})`. The launcher passes the same-directory root assertion; no worker identity, responsibility or callback address is passed.
 2. Anonymous worker opens its own endpoint and sends its session ID, actual port and root-relative project directory to coordinator Pi. Registration starts a normal coordinator turn when idle or queues steering when busy. It creates **no config entry or hidden pending-registration map**.
-3. Coordinator establishes the worker's real worktree and branch and calls `intercom_configure_worker` with **all seven explicit fields**: `sessionId`, `port`, `projectDirectory`, `name`, `description`, `worktree`, `branch`. This only writes config; Intercom does not create worktrees or branches.
+3. Coordinator establishes the worker's real worktree and branch and calls `intercom_configure_worker` with **all seven explicit fields**: `sessionId`, `port`, `projectDirectory`, `name`, `description`, `worktree`, `branch`. This only writes config; Intercom does not create worktrees or branches. When the project folder is not inside a Git repository, there is nothing to establish: `worktree` and `branch` are left out (see [workspace modes](#workspace-modes)).
 4. Coordinator separately calls `intercom_reload_worker({to:"Builder"})`. The idle worker validates and loads its own configuration by session ID, then synchronizes Pi/Herdr tab names. **This is not Pi `/reload`, a restart, cancellation, or work assignment.** No model turn starts.
 5. Coordinator sends explicit work using `intercom_send({to:"Builder",message:"..."})`. Workers can communicate directly with configured peers. Findings do not authorize unrelated implementation. Progress questions ask for reporting and continuation, not cancellation.
 6. Workers report as instructed and wait, without autonomous exit. Coordinator unavailability does not close the worker or cancel its assignment.
@@ -125,7 +125,30 @@ Existing workers restore responsibility by session ID, bind their saved port or,
 
 ## Worker workspaces and operational rules
 
-[The packaged `rules.md`](rules.md) is the single source of Intercom operating instructions. The extension injects it through `before_agent_start`, alongside the session's identity and loaded configuration. It is supplied before each agent run, **not with each tool call or message**. An incoming steering message during an existing run does not trigger another check. Inactive projects receive no Intercom instructions.
+The packaged rules files are the single source of Intercom operating instructions: [`rules.md`](rules.md) holds the rules common to every project, and [`rules-worktrees.md`](rules-worktrees.md) or [`rules-shared-folder.md`](rules-shared-folder.md) holds the rules for the project's [workspace mode](#workspace-modes). The extension injects `rules.md` plus the one file for the detected mode through `before_agent_start`, alongside the session's identity and loaded configuration. If the mode cannot be determined or a rules file cannot be read, the session receives **NOT READY** instructions instead. It is supplied before each agent run, **not with each tool call or message**. An incoming steering message during an existing run does not trigger another check. Inactive projects receive no Intercom instructions.
+
+### Workspace modes
+
+There are two workspace modes. The mode is a fact about the project folder, checked again every time it matters. It is never stored in config, and no setting, flag or tool chooses it.
+
+| Mode | When | Workers |
+|---|---|---|
+| `worktrees` | The project folder is inside a Git repository | Each worker has its own worktree and branch, validated with Git |
+| `shared-folder` | The project folder is not inside a Git repository | Workers have no worktree or branch and all work directly in the project folder |
+
+**How the mode is determined:** the extension walks from the real path of the project folder up to the filesystem root and looks for a `.git` entry (a directory or a file). Finding one at any level means `worktrees`; finding none means `shared-folder`. The `git` program is not run for this, so a missing or broken Git installation inside a repository is never mistaken for "not a repository": the project stays in `worktrees` mode and its workers are not ready until Git works. Any filesystem error other than "does not exist" fails the operation; an uncertain answer is never treated as `shared-folder`. Shared-folder mode cannot be used inside a repository.
+
+**What shared-folder mode gives up:**
+
+- **No isolation.** Every session edits the same files. One session can overwrite another's work, including work in progress.
+- **No history.** There are no commits, so an overwritten or deleted edit cannot be recovered, and the coordinator cannot review a worker's change as a diff.
+- **The only mitigation is assignment by file.** The shared-folder rules tell the coordinator to name the files or folders each worker may change and never to give two workers overlapping files at the same time, and tell workers to change only those files and to list every file they created, changed or deleted. These are instructions to the agents. Nothing locks files or enforces an assignment.
+
+In shared-folder mode `intercom_configure_worker` refuses a `worktree` or `branch` and stores the worker without them. Reload, resume and the per-run check run no Git commands; a worker is ready once its configuration is loaded, and its instructions give the absolute project folder and say that it is shared and is not a Git repository. A worker entry that still has a worktree or branch while the folder is not a repository is **NOT READY** until reconfigured without them; the extension does not fall back to the project folder.
+
+The result is not cached. If the folder later becomes a repository (for example the user runs `git init`), the project is in `worktrees` mode from the next check: workers without a worktree and branch are listed to the coordinator as incomplete configuration and are not ready until each is given a real worktree and branch and reloaded, exactly as for [existing configurations](#existing-configurations). The shared-folder rules tell sessions not to turn the folder into a repository unless the user asks.
+
+The rest of this section describes `worktrees` mode.
 
 Every worker, including investigation/documentation workers, needs a nonblank `worktree` and `branch`; `none` is refused. These fields are worker-only. Worktree paths may be absolute or relative to the project root, including `../sibling-worktree`. The extension resolves them to an absolute path for worker instructions. Session startup and tool defaults remain in the project root: workers must use explicit worktree paths for file operations and project commands. Config discovery is unchanged; a worktree does not become a second Intercom config root.
 
@@ -139,7 +162,7 @@ Changing an existing complete worktree/branch configuration requires a matching 
 
 Old entries missing either workspace field remain readable and unchanged; they do not disable the coordinator or valid workers. Before every coordinator agent run, the extension lists workers needing migration and explicitly instructs it to establish their actual worktrees/branches, call `intercom_configure_worker`, then reload them. If the values cannot be established, it must ask the user rather than invent defaults. Missing fields prevent worker configuration loading and resume. An already-running worker is instructed to report the problem and wait. Reconfigure and reload each affected worker before assigning work. All participating sessions must load the updated extension code; `intercom_reload_worker` alone cannot upgrade an old extension.
 
-`intercom_list`, JSON worker status and monitor details carry the saved worktree/branch. These saved values are not evidence that a worker has loaded them. Extension status reports include `workspaceState` (`loaded` or `not_ready`), describing the last applied/validated configuration, not continuous Git health or task completion. Resume checks the workspace before launch, and the resumed worker independently validates and loads it again.
+`intercom_list`, JSON worker status and monitor details carry the saved worktree/branch. In shared-folder mode `intercom_list` adds a `workspace` note and each JSON worker status entry a `workspace` value saying the workspace is the shared project folder; such workers are `configured`, not `reconfiguration_required`. These saved values are not evidence that a worker has loaded them. Extension status reports include `workspaceState` (`loaded` or `not_ready`), describing the last applied/validated configuration, not continuous Git health or task completion. Resume checks the workspace before launch, and the resumed worker independently validates and loads it again.
 
 ## Tools and permissions
 
@@ -148,7 +171,7 @@ Every tool rereads current config and checks the live Pi session ID. Names are c
 | Tool | Arguments | Permission / effect |
 |---|---|---|
 | `intercom_create_worker` | `projectDirectory?` (default `.`) | Coordinator; launch anonymous worker at the same root only |
-| `intercom_configure_worker` | `sessionId`, `port`, `projectDirectory`, `name`, `description`, `worktree`, `branch` | Coordinator; all seven fields required, writes only; existing workspace changes require verified idle worker |
+| `intercom_configure_worker` | `sessionId`, `port`, `projectDirectory`, `name`, `description`, `worktree`, `branch` | Coordinator; all seven fields required in `worktrees` mode, `worktree`/`branch` refused in `shared-folder` mode; keep `name` short (ideally one word); writes only; existing workspace changes require verified idle worker |
 | `intercom_reload_worker` | `to` (worker name) | Coordinator; idle worker validates and loads config/name without a work turn |
 | `intercom_send` | `to` (name), `message` | Configured, responsibility-loaded sessions; asynchronous message |
 | `intercom_list` | None | Configured coordinator/workers; saved roster, never live health |
@@ -206,7 +229,7 @@ Shared, source-controlled file: `<root>/.pi-intercom/config.json`. Do not ignore
 
 Legacy coordinator-only `dashboardPort` values are accepted for migration, but the browser dashboard has been retired in 0.4.1. Coordinator startup removes this field through the guarded config-write path. `intercom_list` returns the saved roster without `dashboardPort` or `dashboardUrl`; it does not probe live availability. The agent messaging `port` is unchanged.
 
-Workers have `coordinator:false`, `worktree`, `branch`, and an existing `projectDirectory`. Launch/resume requires `projectDirectory` to equal the config root (`.`); legacy descendant entries remain readable but cannot launch. Writes canonicalize project directories and check real paths (including symlink escapes). Worktree paths use their own rule and may be outside the config root. Only coordinator extension operations write config; ordinary Pi file/shell tools are not restricted.
+Workers have `coordinator:false`, an existing `projectDirectory`, and in `worktrees` mode `worktree` and `branch` (absent in `shared-folder` mode; the mode itself is never written to config). Launch/resume requires `projectDirectory` to equal the config root (`.`); legacy descendant entries remain readable but cannot launch. Writes canonicalize project directories and check real paths (including symlink escapes). Worktree paths use their own rule and may be outside the config root. Only coordinator extension operations write config; ordinary Pi file/shell tools are not restricted.
 
 Initial creation writes/fsyncs a complete temporary file then atomically publishes via a no-replace hard link. Contenders see only complete config; exactly one wins. Unsupported hard-link filesystems fail explicitly, without unsafe fallback. Interrupted staging files can remain as ignored `.tmp` files but are never mistaken for config. Updates are serialized, join Pi's file-mutation queue, validate, fsync a temporary file and atomically rename. Duplicate activation of the same coordinator session in multiple processes and external editors racing writes remain outside V1's guarantees (session locks deferred).
 
@@ -376,6 +399,9 @@ The tag-only workflow is a source change for future releases; historical tags re
 ### Unreleased
 
 - `rules.md` now states the coordinator's objective to keep its own conversation small by delegating detailed work and asking for focused reports.
+- Shared-folder mode: a coordinator in a folder that is not inside a Git repository can now get workers ready. Workers take no worktree or branch and all sessions work directly in the project folder, without isolation or history. The mode is detected from a `.git` entry on every check and is never stored or chosen; projects inside a repository behave as in 0.13.0.
+- The packaged rules are split into `rules.md` (common), `rules-worktrees.md` and `rules-shared-folder.md`; each session receives the common rules plus the file for the detected mode.
+- `rules.md` and the `intercom_configure_worker` description now ask for short worker names, ideally one word that says what the worker does, because the name is shown in tabs and in the worker overview. This is guidance only; nothing validates it.
 
 ### 0.13.0 — worker worktrees and operational rules
 

@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { workspaceFields, fakeValidateWorkspace } from './workspace-fixture.mjs';
+import { workspaceFields, fakeWorkspace } from './workspace-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, rename, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ async function setup(t) {
   let nextPort = 30000;
   const endpoints = new Map(), all = [], wire = [], launches = [];
   const options = {
-    validateWorkspace: fakeValidateWorkspace,
+    ...fakeWorkspace,
     listen: async (_port, accept) => {
       const port = nextPort++; endpoints.set(port, accept);
       return { port, close: async () => { endpoints.delete(port); } };

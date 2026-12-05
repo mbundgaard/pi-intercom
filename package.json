@@ -28,6 +28,8 @@
     "dist",
     "README.md",
     "rules.md",
+    "rules-worktrees.md",
+    "rules-shared-folder.md",
     "references/observability.md",
     "references/releasing.md",
     "references/herdr-core.md",

@@ -1,12 +1,33 @@
 import { execFile } from 'node:child_process';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { fail, requireWorkspace, type Agent } from './config.js';
+import { fail, requireWorkspace, type Agent, type WorkspaceMode } from './config.js';
 
 const exec = promisify(execFile);
 const CHECK_TIMEOUT_MS = 3000;
 export interface WorkerWorkspace { worktree: string; branch: string }
+
+/**
+ * Filesystem-only: any `.git` entry (directory or file) from the project folder up to the
+ * filesystem root means worktrees mode. Git is deliberately not run, so a missing or failing
+ * Git can never look like "not a repository" and silently remove worktree isolation.
+ * Not cached: `git init` changes the mode on the next check. Any error except a missing
+ * `.git` entry fails the caller; uncertainty is never shared-folder.
+ */
+export async function detectWorkspaceMode(root: string): Promise<WorkspaceMode> {
+  try {
+    for (let current = await realpath(root); ; ) {
+      try { await lstat(path.join(current, '.git')); return 'worktrees'; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      const parent = path.dirname(current);
+      if (parent === current) return 'shared-folder';
+      current = parent;
+    }
+  } catch (error) {
+    return fail(`cannot determine whether the project folder is inside a Git repository (${(error as NodeJS.ErrnoException).code ?? 'unknown error'}); not assuming a shared folder`);
+  }
+}
 
 /** Compare the loaded contract, not transport ports or optional workflow metadata. */
 export function sameResponsibility(a: Agent, b: Agent): boolean {

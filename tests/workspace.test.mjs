@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, rm, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ConfigStore, requireWorkspace, validateConfig } from '../dist/config.js';
-import { validateWorkerWorkspace } from '../dist/workspace.js';
+import { detectWorkspaceMode, validateWorkerWorkspace } from '../dist/workspace.js';
 import { Intercom } from '../dist/runtime.js';
 import { renderMonitor } from '../dist/monitor-view.js';
 import { createGitWorkspace, workspaceFields, git } from './workspace-fixture.mjs';
@@ -16,10 +16,19 @@ async function repository(t) {
   await mkdir(root); await createGitWorkspace(root);
   return { root, base, worktree: path.join(root, workspaceFields.worktree) };
 }
-async function runtimes(t, options = {}) {
+// A real folder outside any repository; detection is never faked for it.
+async function plainFolder(t) {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), 'intercom-shared-folder-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = path.join(base, 'project with spaces');
+  await mkdir(root);
+  assert.equal(await detectWorkspaceMode(root), 'shared-folder', 'the temporary directory must not be inside a Git repository');
+  return { root, base };
+}
+async function runtimes(t, options = {}, folder = repository) {
   const all = [], checks = [], messages = [], launches = [];
   t.after(async () => { for (const runtime of all) await runtime.close(); });
-  const f = await repository(t);
+  const f = await folder(t);
   await new ConfigStore(f.root).initialize('c', 12345);
   const shared = { launch: async request => { launches.push(request); return { launched: true }; },
     validateWorkspace: async (root, worker) => { checks.push(worker.sessionId); return validateWorkerWorkspace(root, worker); }, ...options };
@@ -28,7 +37,7 @@ async function runtimes(t, options = {}) {
     const runtime = new Intercom(host, shared); all.push(runtime); await runtime.start(); return runtime;
   }
   const c = await start('c'), w = await start('w');
-  const values = { sessionId: 'w', name: 'Builder', description: 'Assigned work', projectDirectory: '.', port: w.endpoint.port, ...workspaceFields };
+  const values = { sessionId: 'w', name: 'Builder', description: 'Assigned work', projectDirectory: '.', port: w.endpoint.port, ...(folder === repository ? workspaceFields : {}) };
   const configure = async () => { await c.tool('configure_worker', values); await c.tool('reload_worker', { to: 'Builder' }); };
   return { ...f, c, w, checks, messages, launches, start, values, configure };
 }
@@ -211,4 +220,188 @@ test('monitor details show both workspace fields, including clear legacy migrati
   output = renderMonitor(snapshot, 120, 24, Date.now(), false, { selectedIndex: 0, details: true }).join('\n');
   assert.match(output, /Worktree: Missing — reconfigure worker/);
   assert.match(output, /Branch: Missing — reconfigure worker/);
+});
+
+test('mode detection reads only the filesystem: repository root, nested folder, .git file, and no repository', async t => {
+  const f = await repository(t);
+  assert.equal(await detectWorkspaceMode(f.root), 'worktrees');
+  const nested = path.join(f.root, 'packages', 'deep'); await mkdir(nested, { recursive: true });
+  assert.equal(await detectWorkspaceMode(nested), 'worktrees');
+  const plain = await plainFolder(t);
+  assert.equal(await detectWorkspaceMode(plain.root), 'shared-folder');
+  // Linked worktrees and submodules have a .git file, not a directory. Content is never parsed.
+  const linked = path.join(plain.base, 'linked'), below = path.join(linked, 'src');
+  await mkdir(below, { recursive: true }); await writeFile(path.join(linked, '.git'), 'gitdir: elsewhere\n');
+  assert.equal(await detectWorkspaceMode(linked), 'worktrees');
+  assert.equal(await detectWorkspaceMode(below), 'worktrees');
+  assert.equal(await detectWorkspaceMode(plain.root), 'shared-folder', 'a sibling repository does not change the mode');
+  // No Git on PATH must not change the answer in either direction.
+  const original = process.env.PATH; process.env.PATH = '';
+  try {
+    assert.equal(await detectWorkspaceMode(f.root), 'worktrees');
+    assert.equal(await detectWorkspaceMode(plain.root), 'shared-folder');
+  } finally { process.env.PATH = original; }
+});
+
+test('mode detection fails closed: a missing or unreadable folder is an error, never shared-folder', async t => {
+  const plain = await plainFolder(t);
+  await assert.rejects(detectWorkspaceMode(path.join(plain.root, 'missing')), /cannot determine whether the project folder is inside a Git repository \(ENOENT\)/);
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.diagnostic('permission case skipped: needs POSIX permissions and a non-root user');
+  // The folder resolves, but its .git entry cannot be looked up.
+  await chmod(plain.root, 0o000);
+  try { await assert.rejects(detectWorkspaceMode(plain.root), /cannot determine whether the project folder is inside a Git repository \(EACCES\); not assuming a shared folder/); }
+  finally { await chmod(plain.root, 0o700); }
+});
+
+test('an undetermined mode blocks configure, reload, resume and runs instead of sharing the folder', async t => {
+  const f = await runtimes(t); await f.configure();
+  const before = await readFile(f.c.store.file, 'utf8');
+  const unknown = async () => { throw new Error('PiIntercom: cannot determine whether the project folder is inside a Git repository (EACCES); not assuming a shared folder'); };
+  f.c.options.detectWorkspaceMode = unknown;
+  const { worktree, branch, ...withoutWorkspace } = f.values;
+  for (const values of [f.values, withoutWorkspace]) await assert.rejects(f.c.tool('configure_worker', values), /cannot determine/);
+  await assert.rejects(f.c.tool('resume_worker', { to: 'Builder', confirmClosed: true }), /cannot determine/);
+  await assert.rejects(f.c.tool('list', {}), /cannot determine/);
+  await assert.rejects(f.c.tool('worker_status', {}), /cannot determine/);
+  assert.match(await f.c.beforeRunInstructions(), /NOT READY.*cannot determine/);
+  // Both runtimes share these options: the loaded worker loses readiness rather than sharing the folder.
+  const blocked = await f.w.beforeRunInstructions();
+  assert.match(blocked, /NOT READY.*cannot determine/);
+  assert.doesNotMatch(blocked, /you work directly|Worktree:/);
+  assert.equal(f.w.responsibility, undefined);
+  await assert.rejects(f.w.reload(), /cannot determine/);
+  assert.equal(await readFile(f.c.store.file, 'utf8'), before);
+  assert.equal(f.launches.length, 0);
+  f.c.options.detectWorkspaceMode = undefined;
+  assert.match(await f.w.beforeRunInstructions(), /NOT READY/, 'a later successful check is not a reload');
+  await f.c.tool('reload_worker', { to: 'Builder' });
+  const prompt = await f.w.beforeRunInstructions();
+  assert.match(prompt, /Identity: Builder/);
+  assert.match(prompt, /Branch: work\/test/);
+});
+
+test('worktrees mode still requires both fields through the tool and stores nothing without them', async t => {
+  const f = await runtimes(t);
+  const before = await readFile(f.c.store.file, 'utf8');
+  const { worktree, branch, ...withoutWorkspace } = f.values;
+  for (const values of [withoutWorkspace, { ...withoutWorkspace, worktree }, { ...withoutWorkspace, branch }]) {
+    await assert.rejects(f.c.tool('configure_worker', values), /requires worktree and branch/);
+  }
+  assert.equal(await readFile(f.c.store.file, 'utf8'), before);
+  assert.doesNotMatch(await f.c.beforeRunInstructions(), /Workspace mode/);
+  assert.equal((await f.c.tool('list', {})).workspace, undefined);
+  await f.configure();
+  const status = (await f.c.tool('worker_status', { name: 'Builder' })).workers[0];
+  assert.equal(status.configuration, 'configured (not proof of loaded configuration)');
+  assert.equal(Object.hasOwn(status, 'workspace'), false);
+});
+
+test('ConfigStore keeps requiring workspace fields by default and stores shared-folder workers without them', async t => {
+  const { root } = await plainFolder(t), store = new ConfigStore(root);
+  await store.initialize('c', 12345);
+  const worker = { sessionId: 'w', name: 'Worker', description: 'Review', port: 12346, projectDirectory: '.' };
+  await assert.rejects(store.configure('c', worker), /requires worktree and branch/);
+  for (const extra of [workspaceFields, { worktree: '.worker' }, { branch: 'work/test' }]) {
+    await assert.rejects(store.configure('c', { ...worker, ...extra }, undefined, undefined, 'shared-folder'), /cannot have a worktree or branch/);
+  }
+  await store.configure('c', worker, undefined, undefined, 'shared-folder');
+  const saved = JSON.parse(await readFile(store.file, 'utf8')).agents[1];
+  assert.deepEqual(saved, { ...worker, coordinator: false });
+});
+
+test('shared-folder mode: a folder outside any repository configures, reloads, runs and resumes workers without Git', async t => {
+  const validateWorkspace = async () => assert.fail('shared-folder mode must not run Git validation');
+  const f = await runtimes(t, { validateWorkspace }, plainFolder);
+  const before = await readFile(f.c.store.file, 'utf8');
+  for (const extra of [workspaceFields, { worktree: '.worker' }, { branch: 'work/test' }]) {
+    await assert.rejects(f.c.tool('configure_worker', { ...f.values, ...extra }), /not inside a Git repository.*cannot have a worktree or branch/);
+  }
+  assert.equal(await readFile(f.c.store.file, 'utf8'), before);
+  assert.match(await f.w.beforeRunInstructions(), /Anonymous\/unloaded worker/);
+
+  await f.configure();
+  const saved = JSON.parse(await readFile(f.c.store.file, 'utf8')).agents.find(a => a.sessionId === 'w');
+  assert.equal(Object.hasOwn(saved, 'worktree'), false); assert.equal(Object.hasOwn(saved, 'branch'), false);
+  assert.equal(f.w.responsibility.name, 'Builder');
+  const prompt = await f.w.beforeRunInstructions();
+  assert.match(prompt, /Identity: Builder/);
+  assert.ok(prompt.includes(`you work directly in the project folder ${f.root}.`));
+  assert.match(prompt, /shared with every other session and is not a Git repository/);
+  assert.doesNotMatch(prompt, /Worktree:|Branch:|NOT READY/);
+  const coordinator = await f.c.beforeRunInstructions();
+  assert.match(coordinator, /Workspace mode: shared-folder\./);
+  assert.doesNotMatch(coordinator, /incomplete configuration/);
+
+  await f.c.tool('send', { to: 'Builder', message: 'Change only notes.txt' });
+  assert.match(f.messages.at(-1).text, /Change only notes\.txt/);
+  await f.w.tool('report_work', { status: 'ready_for_review', summary: 'Changed notes.txt' });
+  await f.w.report();
+  const report = JSON.parse(f.messages.at(-1).text.split('\n')[1]);
+  assert.equal(report.workspaceState, 'loaded');
+  assert.equal(Object.hasOwn(report, 'worktree'), false);
+
+  const roster = await f.c.tool('list', {});
+  assert.match(roster.workspace, /shared project folder/);
+  assert.equal(roster.agents.find(a => a.sessionId === 'w').worktree, undefined);
+  const status = (await f.c.tool('worker_status', { name: 'Builder', probe: true })).workers[0];
+  assert.equal(status.configuration, 'configured (not proof of loaded configuration)');
+  assert.match(status.workspace, /shared project folder/);
+  assert.equal(status.worktree, null); assert.equal(status.branch, null);
+  assert.equal(status.connection.state, 'connected');
+
+  await f.w.close();
+  await f.c.tool('resume_worker', { to: 'Builder', confirmClosed: true });
+  assert.deepEqual(f.launches.map(launch => launch.sessionId), ['w']);
+  const restarted = await f.start('w');
+  assert.equal(restarted.responsibility.name, 'Builder');
+  assert.match(await restarted.beforeRunInstructions(), /you work directly in the project folder/);
+  assert.match(f.messages.at(-1).text, /"workspaceState":"loaded"/);
+});
+
+test('shared-folder mode: a leftover worktree or branch is not ready until reconfigured, never a fallback to the project folder', async t => {
+  const f = await runtimes(t, {}, plainFolder);
+  await f.c.store.update('c', config => { config.agents.push({ ...f.values, ...workspaceFields, coordinator: false }); });
+  await assert.rejects(f.c.tool('reload_worker', { to: 'Builder' }), /cannot have a worktree or branch/);
+  assert.equal(f.w.responsibility, undefined);
+  const prompt = await f.w.beforeRunInstructions();
+  assert.match(prompt, /NOT READY.*cannot have a worktree or branch; configure the worker without them/);
+  assert.doesNotMatch(prompt, /you work directly/);
+  await assert.rejects(f.c.tool('resume_worker', { to: 'Builder', confirmClosed: true }), /cannot have a worktree or branch/);
+  assert.equal(f.launches.length, 0);
+  await f.w.report();
+  assert.match(f.messages.at(-1).text, /"workspaceState":"not_ready"/);
+  assert.equal((await f.c.tool('worker_status', { name: 'Builder' })).workers[0].configuration, 'reconfiguration_required');
+  await assert.rejects(f.c.tool('send', { to: 'Builder', message: 'Premature assignment' }), /load responsibility/);
+  await f.configure();
+  assert.match(await f.w.beforeRunInstructions(), /you work directly in the project folder/);
+  assert.equal((await f.c.tool('worker_status', { name: 'Builder' })).workers[0].configuration, 'configured (not proof of loaded configuration)');
+});
+
+test('git init turns a shared folder into worktrees mode on the next check; loaded workers become incomplete until given a worktree', async t => {
+  const f = await runtimes(t, {}, plainFolder); await f.configure();
+  assert.match(await f.w.beforeRunInstructions(), /you work directly in the project folder/);
+  await createGitWorkspace(f.root);
+  assert.equal(await detectWorkspaceMode(f.root), 'worktrees');
+
+  const coordinator = await f.c.beforeRunInstructions();
+  assert.match(coordinator, /Workers with incomplete configuration: \["Builder"\]/);
+  assert.doesNotMatch(coordinator, /Workspace mode: shared-folder/);
+  const prompt = await f.w.beforeRunInstructions();
+  assert.match(prompt, /NOT READY.*requires worktree and branch/);
+  assert.equal(f.w.responsibility, undefined);
+  await f.w.report();
+  assert.match(f.messages.at(-1).text, /"workspaceState":"not_ready"/);
+  assert.equal((await f.c.tool('worker_status', { name: 'Builder' })).workers[0].configuration, 'reconfiguration_required');
+  assert.equal((await f.c.tool('list', {})).workspace, undefined);
+  await assert.rejects(f.c.tool('configure_worker', f.values), /requires worktree and branch/);
+  await assert.rejects(f.c.tool('reload_worker', { to: 'Builder' }), /requires worktree and branch/);
+  await assert.rejects(f.c.tool('resume_worker', { to: 'Builder', confirmClosed: true }), /requires worktree and branch/);
+
+  // The existing legacy-entry path: supply the real worktree and branch, then reload.
+  await f.c.tool('configure_worker', { ...f.values, ...workspaceFields });
+  await f.c.tool('reload_worker', { to: 'Builder' });
+  const migrated = await f.w.beforeRunInstructions();
+  assert.ok(migrated.includes(`Worktree: ${path.join(f.root, workspaceFields.worktree)}`));
+  assert.match(migrated, /Branch: work\/test/);
+  assert.doesNotMatch(await f.c.beforeRunInstructions(), /incomplete configuration/);
 });

@@ -97,3 +97,27 @@ test('pagination and name selection return bounded, valid complete JSON', () => 
   assert.deepEqual(workerStatusPage(s,{},now).workers,[]);
   assert.deepEqual(workerStatusPage(s,{},now).errors,['config_unavailable']);
 });
+
+test('configuration and workspace follow the workspace mode', () => {
+  const s = snapshot(), agent = s.config.agents[1];
+  const entry = mode => workerStatusPage(s, mode ? { workspaceMode: mode } : {}, now).workers[0];
+  // Default and explicit worktrees mode are the 0.13.0 output: fields required, no workspace key.
+  for (const mode of [undefined, 'worktrees']) {
+    assert.equal(entry(mode).configuration, 'reconfiguration_required');
+    assert.equal(Object.hasOwn(entry(mode), 'workspace'), false);
+  }
+  let shared = entry('shared-folder');
+  assert.equal(shared.configuration, 'configured (not proof of loaded configuration)');
+  assert.equal(shared.workspace, 'shared project folder (not a Git repository)');
+  assert.equal(shared.worktree, null); assert.equal(shared.branch, null);
+
+  Object.assign(agent, { worktree: '.worker', branch: 'work/test' });
+  assert.equal(entry('worktrees').configuration, 'configured (not proof of loaded configuration)');
+  assert.equal(entry('worktrees').worktree, '.worker');
+  shared = entry('shared-folder');
+  assert.equal(shared.configuration, 'reconfiguration_required', 'leftover fields are not silently ignored');
+  assert.equal(shared.branch, 'work/test');
+  delete agent.worktree;
+  assert.equal(entry('shared-folder').configuration, 'reconfiguration_required');
+  assert.equal(entry('worktrees').configuration, 'reconfiguration_required');
+});

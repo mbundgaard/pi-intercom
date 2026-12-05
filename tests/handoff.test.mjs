@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { workspaceFields, fakeValidateWorkspace } from './workspace-fixture.mjs';
+import { workspaceFields, fakeWorkspace } from './workspace-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -40,7 +40,7 @@ async function fixture(t, options = {}) {
     close: async (proof, id, guard, beforeSubmit) => { guard(); await beforeSubmit(); guard(); closes.push(proof); assert.equal(id, 'w'); return options.outcome ?? { paneClosed: true, workerExited: true }; },
     ...options.provider,
   };
-  const shared = { validateWorkspace: fakeValidateWorkspace, launch: async () => assert.fail('no launch'), observe: () => ({ record() {}, close() {} }),
+  const shared = { ...fakeWorkspace, launch: async () => assert.fail('no launch'), observe: () => ({ record() {}, close() {} }),
     closeProvider: provider, closeTimeoutMs: options.timeout ?? 2000,
     send: async (port, message) => { wire.push(message); if (options.intercept) await options.intercept(message); await send(port, message); },
   };

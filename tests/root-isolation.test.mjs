@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { workspaceFields, fakeValidateWorkspace } from './workspace-fixture.mjs';
+import { workspaceFields, fakeWorkspace } from './workspace-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, readdir, realpath, unlink, rename } from 'node:fs/promises';
 import path from 'node:path';
@@ -85,7 +85,7 @@ test('explicit same-cwd worker uses only its local root config', async t => {
   const f = await fixture(t), local = new ConfigStore(f.child);
   await local.initialize('coordinator', 12345);
   await local.configure('coordinator', { ...workspaceFields, sessionId: 'worker', name: 'Worker', description: 'Scoped work', port: 23456, projectDirectory: '.' });
-  const { instance, events } = runtime(t, f.child, { workspaceRoot: f.child, validateWorkspace: fakeValidateWorkspace }, 'worker');
+  const { instance, events } = runtime(t, f.child, { workspaceRoot: f.child, ...fakeWorkspace }, 'worker');
   await instance.start();
   assert.equal(instance.store.root, await realpath(f.child)); assert.equal((await instance.state()).me.name, 'Worker');
   assert.deepEqual(events.stores, [await realpath(f.child)]); assert.deepEqual(events.observers, [await realpath(f.child)]);
@@ -229,7 +229,7 @@ test('custom store cannot redirect validated root; create/resume only launch sam
   await assert.rejects(bad.instance.start(), /retain validated session root/);
   assert.deepEqual(bad.events.observers, []); assert.deepEqual(bad.events.listens, []);
   let probes = 0;
-  const good = runtime(t, f.root, { validateWorkspace: fakeValidateWorkspace, probe: async () => { probes++; return { state: 'disconnected', checkedAt: null, reason: 'refused', sessionId: 'w' }; } });
+  const good = runtime(t, f.root, { ...fakeWorkspace, probe: async () => { probes++; return { state: 'disconnected', checkedAt: null, reason: 'refused', sessionId: 'w' }; } });
   await good.instance.start();
   await assert.rejects(good.instance.tool('create_worker', { projectDirectory: 'nested/worker' }), /must equal.*forbidden parent config/);
   assert.equal(good.events.launches.length, 0);

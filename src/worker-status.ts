@@ -1,5 +1,6 @@
 import { publicCloseMetadata, type ObservationSnapshot } from './snapshot.js';
 import { currentConnection, sortWorkersByConnection } from './connections.js';
+import type { WorkspaceMode } from './config.js';
 
 const labels: Record<string, string> = {
   processing: 'Processing', thinking: 'Thinking', responding: 'Writing response',
@@ -38,8 +39,9 @@ export function workerObservation(snapshot: ObservationSnapshot, sessionId: stri
 }
 
 /** Bounded JSON data for agents/any presentation layer. No Telegram, UI, probing or model calls. */
-export function workerStatusPage(snapshot: ObservationSnapshot, options: { name?: string; offset?: number; limit?: number } = {}, now = Date.now()) {
+export function workerStatusPage(snapshot: ObservationSnapshot, options: { name?: string; offset?: number; limit?: number; workspaceMode?: WorkspaceMode } = {}, now = Date.now()) {
   const offset = options.offset ?? 0, limit = options.limit ?? 10;
+  const shared = options.workspaceMode === 'shared-folder';
   if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('Invalid pagination: offset >= 0, limit 1–20');
   if (options.name !== undefined && (typeof options.name !== 'string' || !options.name.trim())) throw new Error('Worker name must be nonblank');
   let roster = snapshot.config?.agents.filter(a => !a.coordinator) ?? [];
@@ -62,7 +64,9 @@ export function workerStatusPage(snapshot: ObservationSnapshot, options: { name?
     };
     const entry = { sessionId: agent.sessionId, name: agent.name, description: agent.description,
       worktree: agent.worktree ?? null, branch: agent.branch ?? null,
-      configuration: agent.worktree && agent.branch ? 'configured (not proof of loaded configuration)' : 'reconfiguration_required',
+      // Shared-folder workers are complete without workspace fields; leftover fields need reconfiguration.
+      ...(shared ? { workspace: 'shared project folder (not a Git repository)' } : {}),
+      configuration: (shared ? agent.worktree === undefined && agent.branch === undefined : agent.worktree && agent.branch) ? 'configured (not proof of loaded configuration)' : 'reconfiguration_required',
       ...workerObservation(snapshot, agent.sessionId, now),
       connection: currentConnection(agent.sessionId, snapshot.connections, now),
       handoff: saved.handoff ? { ...saved.handoff, ageSeconds: ageSeconds(saved.handoff.updatedAt), selfReported: true } : null,
