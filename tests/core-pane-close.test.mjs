@@ -13,7 +13,9 @@ async function fixture(t) {
   await Promise.all(files.map((f, i) => writeFile(f, JSON.stringify({ type: 'session', id: i ? 'worker' : 'coordinator' }) + '\n')));
   const core = 'opaque-core-identity', calls = [], processes = new Map([[100, { start: '10', state: 'S' }], [200, { start: '20', state: 'S' }]]);
   const records = new Map([['t1', { address: 't1', state: 'live', created_ms: 1, foreground: { pid: 100 }, parent: null }], ['t2', { address: 't2', state: 'live', created_ms: 2, foreground: { pid: 200 }, parent: 't1' }]]);
-  const f = { coreVersion: '2.0.0', version: 1, calls, processes, records, after: undefined, committed: false,
+  // Like core 0.1.18: `terminal.list` carries `machines` only when one has been added,
+  // and `hidden_finished` counts the finished terminals a listing without `all` left out.
+  const f = { coreVersion: '2.0.0', version: 1, calls, processes, records, after: undefined, committed: false, machines: [],
     value: { spaces: [{ id: 'sp1', name: 'Project', tabs: [1, 2].map(i => ({ id: `tb${i}`, name: i === 1 ? 'Main' : 'Worker', root: { id: `tb${i}`, type: 'row', children: [{ id: `p${i}`, type: 'block', content: { terminal: `t${i}` } }] } })) }] },
   };
   const call = async (method, params) => {
@@ -22,7 +24,10 @@ async function fixture(t) {
     let result;
     if (method === 'server.status') result = { version: f.coreVersion, core: { id: core, name: 'host' }, pid: 99 };
     else if (method === 'terminal.get') result = records.get(params.terminal);
-    else if (method === 'terminal.list') result = { terminals: [...records.values()], hidden_finished: 0, machines: [] };
+    else if (method === 'terminal.list') {
+      const terminals = [...records.values()].filter(r => params.all || r.state !== 'finished');
+      result = { terminals, hidden_finished: records.size - terminals.length, ...(f.machines.length ? { machines: f.machines } : {}) };
+    } else if (method === 'machine.list') result = { machines: f.machines };
     else if (method === 'doc.get') result = { version: f.version, value: f.value };
     else if (method === 'terminal.kill') {
       assert.equal(f.committed, true, 'kill must follow the handoff commit');
@@ -55,6 +60,51 @@ test('identity mismatch, active descendants and rejected handoff commit prevent 
     if (kind === 'child') f.records.set('t3', { address: 't3', state: 'live', parent: 't2' });
     await assert.rejects(f.c.close(f.identity, 'worker', f.guard, kind === 'commit' ? async () => { throw new Error('epoch invalidated'); } : f.commit));
     assert.equal(f.calls.some(c => c.method === 'terminal.kill'), false);
+  }
+});
+const finished = (address, parent = null) => ({ address, state: 'finished', created_ms: 1, finished_ms: 2, parent });
+const machine = state => ({ name: 'rohan', target: 'rohan', id: 'other-core', host: 'rohan', version: '0.1.18', state });
+const methods = f => f.calls.map(c => c.method);
+test('closes on a core that omits machines and holds finished terminals in its history', async t => {
+  const f = await fixture(t);
+  for (const address of ['t5', 't6', 't7']) f.records.set(address, finished(address));
+  f.after = (method, params, result) => {
+    if (method !== 'terminal.list') return;
+    assert.deepEqual(params, { all: true });
+    assert.deepEqual(Object.keys(result).sort(), ['hidden_finished', 'terminals']);
+    assert.equal(result.terminals.length, 5);
+  };
+  assert.deepEqual(await f.c.close(f.identity, 'worker', f.guard, f.commit), { paneClosed: true, workerExited: true });
+  // The absent key is settled by the core's own machine list, once, before the stop.
+  assert.equal(methods(f).filter(m => m === 'machine.list').length, 1);
+  assert.ok(methods(f).indexOf('terminal.list') < methods(f).indexOf('machine.list'));
+  assert.ok(methods(f).indexOf('machine.list') < methods(f).indexOf('terminal.kill'));
+});
+test('an explicit empty machines list needs no second question', async t => {
+  const f = await fixture(t);
+  f.after = (method, _params, result) => { if (method === 'terminal.list') result.machines = []; };
+  assert.deepEqual(await f.c.close(f.identity, 'worker', f.guard, f.commit), { paneClosed: true, workerExited: true });
+  assert.equal(methods(f).includes('machine.list'), false);
+});
+test('any other machine, an unanswered machine question or an incomplete inventory still refuses before the commit', async t => {
+  const cases = {
+    'connected machine listed with the terminals': f => { f.machines = [machine('connected')]; },
+    'unreachable machine listed with the terminals': f => { f.machines = [machine('unreachable')]; },
+    'machines key present but not a list': f => { f.after = (method, _p, result) => { if (method === 'terminal.list') result.machines = null; }; },
+    'key absent while machine.list reports a machine': f => { f.after = (method, _p, result) => { if (method === 'machine.list') result.machines = [machine('unreachable')]; }; },
+    'key absent and machine.list answers without a list': f => { f.after = (method, _p, result) => { if (method === 'machine.list') delete result.machines; }; },
+    'key absent and machine.list is unavailable': f => { f.before = method => { if (method === 'machine.list') throw new Error('unsupported API method machine.list'); }; },
+    'finished terminals left out of the inventory': f => { f.after = (method, _p, result) => { if (method === 'terminal.list') result.hidden_finished = 1; }; },
+    'inventory without a hidden_finished count': f => { f.after = (method, _p, result) => { if (method === 'terminal.list') delete result.hidden_finished; }; },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    const f = await fixture(t);
+    f.records.set('t5', finished('t5'));
+    arrange(f);
+    await assert.rejects(f.c.close(f.identity, 'worker', f.guard, f.commit), undefined, name);
+    assert.equal(f.committed, false, name);
+    assert.equal(methods(f).some(m => m === 'terminal.kill' || m === 'doc.set'), false, name);
+    assert.equal(f.value.spaces[0].tabs.length, 2, name);
   }
 });
 test('lost stop response remains uncertain and never permits replay', async t => {

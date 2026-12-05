@@ -131,13 +131,25 @@ function terminalResult(record: any, terminal: string, created: number): boolean
   return true;
 }
 
-/** Include finished ancestors too. Missing ancestry, cycles, duplicate addresses,
- * foreign machines (including disconnected ones) and unknown states fail closed.
+/** No machine but this core's own may be involved, connected or not. `terminal.list`
+ * carries `machines` only when at least one has been added (observed on core 0.1.18,
+ * although its schema lists the key as required), so an absent key is not taken as
+ * the answer: the core's own `machine.list` must then report none. A key that is
+ * present must be an empty array. A core without `machine.list` fails closed. */
+async function noForeignMachines(list: any, query: CoreCall): Promise<void> {
+  if (list?.machines !== undefined) return requireProof(Array.isArray(list.machines) && list.machines.length === 0);
+  const added = await query('machine.list', {});
+  requireProof(Array.isArray(added?.machines) && added.machines.length === 0);
+}
+
+/** Include finished ancestors too. Missing ancestry, cycles, duplicate addresses
+ * and unknown states fail closed. `hidden_finished` counts the finished terminals a
+ * listing left out: zero proves the core honoured `all` and the inventory is
+ * complete, however many finished terminals its history holds.
  * Core children normally end with their parent; outlive-parent is NOT permission
  * to kill somebody else's worker. This snapshot is not an atomic spawn barrier. */
 function noDescendants(list: any, target: WorkerPaneIdentity, own: WorkerPaneIdentity, targetCreated: number, ownCreated: number): void {
-  requireProof(Array.isArray(list?.terminals) && list.terminals.length <= 4096 &&
-    list.hidden_finished === 0 && Array.isArray(list.machines) && list.machines.length === 0);
+  requireProof(Array.isArray(list?.terminals) && list.terminals.length <= 4096 && list.hidden_finished === 0);
   const records = new Map<string, any>();
   for (const r of list.terminals) {
     terminalAddress(r?.address);
@@ -270,7 +282,9 @@ export function createCoreCloseProvider(options: CorePaneCloseOptions): ClosePro
           const first = await inspectTarget(ctx, target, expectedSessionId);
           // Revalidate on the SAME connection after slow header/process/layout reads.
           const proof = await inspectTarget(ctx, target, expectedSessionId, first);
-          noDescendants(await ctx.query('terminal.list', { all: true }), target, ctx.own, proof.created, ctx.ownCreated);
+          const inventory = await ctx.query('terminal.list', { all: true });
+          noDescendants(inventory, target, ctx.own, proof.created, ctx.ownCreated);
+          await noForeignMachines(inventory, ctx.query);
           await ctx.checkProcess(target);
           await ctx.core();
           live(await ctx.query('terminal.get', { terminal: target.terminalId }), target, proof.created);

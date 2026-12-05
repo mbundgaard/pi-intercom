@@ -42,6 +42,12 @@ This is best-effort, not an atomic compare-and-stop primitive. Core completion m
 
 Linux worker closure additionally checks canonical session headers and process start ticks, and retains the existing successful handoff-result persistence, final settlement and same-epoch commit protocol. Windows worker closure remains disabled because equivalent process-identity proof is not implemented. No graceful cancellation support was enabled.
 
+Immediately before the stop, worker closure reads one inventory with `terminal.list` and `all: true` and requires all of the following. Each failure refuses the close before the handoff commit, so nothing is stopped.
+
+- **The inventory is complete.** `hidden_finished` must be 0. The field counts the finished terminals a listing left out: with `all` it is 0 however many finished terminals the history holds, and without `all` it is the number hidden. Zero therefore proves the core honoured `all`; it does not require an empty history.
+- **No other machine is added to this core**, connected or not. Core 0.1.18 includes `machines` in the listing only when at least one machine has been added, although its schema lists the key as required. An absent key is not taken as the answer: Intercom then asks `machine.list` and requires an empty list. A key that is present must be an empty array. A core that does not offer `machine.list` is refused.
+- **Target and coordinator are live, local terminals** with the recorded creation time and foreground process, and no live terminal descends from the target.
+
 ## Validation boundaries
 
 Local validation covers transport framing/errors, core identity/version checks, bounded CAS conflict retries from a fresh read, no-replay behavior for everything else, missing/ambiguous layout refusal, quoting/root isolation, ownership, descendant refusal, handoff commit ordering, process-exit observation, monitor close/reopen and sibling preservation. Tests use mocked API connections and disposable files; no real workers are needed.
@@ -49,5 +55,7 @@ Local validation covers transport framing/errors, core identity/version checks, 
 Adapter fixtures strip inherited `HC_*` and `HERDR_*` variables. A prior development test inherited the coordinator terminal and changed its tab to a fixture name; this was an isolation bug. The owner restored the title to **Main**. The test isolation fix prevents those mocked sessions from accessing the live connection again.
 
 A read-only check verified that the real core's document maps this coordinator to its actual Windows-app tab. That does not establish complete native Windows execution or rendered UI behavior. End-to-end worker startup/reload and Windows rendering still require an authorized live acceptance test. No workers are to be created merely to satisfy this checklist without owner authorization.
+
+Worker closure on the current core was run end to end on a disposable hc 0.1.18 core (own `HC_SESSION` and scratch state): two real Intercom runtimes in two core terminals, the handoff workflow over loopback HTTP, the production close provider with its default process and session-header checks, one real `terminal.kill` and the layout write. The Pi host and its model were stand-ins, the session files held only a header, and the layout document was written by the test because no Herdr app was attached, so the app's own reconciliation after a terminal ends was not exercised. The real core was only read: a dry run with every mutating method refused locally reached the stop request for a real worker without sending it.
 
 No package release, installation or session reload is implied by a successful build.
