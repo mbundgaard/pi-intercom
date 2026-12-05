@@ -11,6 +11,11 @@ import { HandoffWorkflow } from '../dist/handoff.js';
 
 const identity = { workspaceId: 'space', paneId: 'pane', terminalId: 'terminal', sessionId: 'w', sessionFile: '/private/session.jsonl', pid: 123, processStart: '456' };
 const pause = () => new Promise(resolve => setTimeout(resolve, 5));
+// Captured before any test mocks the timers. Windows can briefly refuse the config
+// replace-rename; the store's retry must wait in real time, or a test that has
+// frozen setTimeout would hang on it.
+const realSetTimeout = setTimeout;
+const retryDelay = milliseconds => new Promise(resolve => realSetTimeout(resolve, milliseconds));
 // Fixture-only diagnostics: bounded public states/codes, never raw config,
 // summary text, pane identity, filesystem paths or full exception messages.
 const activeDiagnostics = new Set();
@@ -41,7 +46,7 @@ async function fixture(t, options = {}) {
     ...options.provider,
   };
   const shared = { ...fakeWorkspace, launch: async () => assert.fail('no launch'), observe: () => ({ record() {}, close() {} }),
-    closeProvider: provider, closeTimeoutMs: options.timeout ?? 2000,
+    closeProvider: provider, closeTimeoutMs: options.timeout ?? 2000, store: root => new ConfigStore(root, { delay: retryDelay }),
     send: async (port, message) => { wire.push(message); if (options.intercept) await options.intercept(message); await send(port, message); },
   };
   const host = id => ({ cwd: root, sessionId: () => id, busy: () => id === 'w' && busy,
@@ -160,8 +165,18 @@ test('failed atomic summary persistence prevents readiness and pane closure', as
   fail = false;
 });
 
-test('summary temporary-file sync crossing deadline cannot publish a late handoff or close', async t => {
-  const f = await fixture(t, { timeout: 300 }); const job = await f.request(); await f.prepared();
+test('summary temporary-file sync crossing deadline cannot publish a late handoff or close', { timeout: 10000 }, async t => {
+  let delivered;
+  const prepared = new Promise(resolve => { delivered = resolve; });
+  const f = await fixture(t, { timeout: 300, onDelivery: ({ id, text }) => {
+    if (id === 'w' && text.includes('intercom_report_handoff')) delivered();
+  } });
+  // Freeze the workflow clock while the real config writes and HTTP round trips of
+  // the preparation run: on a slow runner they can take longer than the 300 ms job
+  // itself. The deadline then passes exactly when the summary write is inside
+  // sync; the production timeout callback and the publication guard still run.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const job = await f.request(); await prepared;
   let release, entered;
   const gate = new Promise(resolve => { release = resolve; });
   const started = new Promise(resolve => { entered = resolve; });
@@ -176,7 +191,7 @@ test('summary temporary-file sync crossing deadline cannot publish a late handof
   };
   const report = f.report(job); const rejected = assert.rejects(report);
   await started;
-  await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(job.deadlineAt) - Date.now()) + 20));
+  t.mock.timers.tick(Math.max(0, Date.parse(job.deadlineAt) - Date.now()) + 20);
   release(); await rejected;
   await f.waitForJob('timed_out');
   assert.equal((await f.entry()).handoff, undefined); assert.equal(f.closes.length, 0);
