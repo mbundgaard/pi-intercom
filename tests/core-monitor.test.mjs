@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { ensureCoreMonitorPane, closeCoreMonitorPane } from '../dist/core-monitor.js';
 import { CORE_CONFLICT_ATTEMPTS, CoreConflictError } from '../dist/herdr-core.js';
 
@@ -281,6 +281,122 @@ test('lost terminal.run response is persistently fenced, even when a terminal wa
   await assert.rejects(ensureCoreMonitorPane(f.options), /partial launch/); assert.deepEqual(f.mutations(), []);
 });
 
+// Another writer changes the layout right after chosen document reads of an open,
+// as a worker tab rename or the app saving its layout would.
+const changeAfterRead = (f, chosen) => {
+  let reads = 0, changes = 0;
+  f.after = method => {
+    if (method !== 'doc.get' || !chosen(++reads)) return;
+    f.value.metadata.concurrent = ++changes; f.value.spaces[0].tabs[1].name = `Renamed ${changes}`; f.version++;
+  };
+};
+const everyAttempt = read => read % 2 === 1; // The first of each attempt's two reads.
+const noRecord = f => assert.rejects(access(f.file), { code: 'ENOENT' });
+const leftovers = async f => (await readdir(path.dirname(f.file))).filter(name => name.endsWith('.lock') || name.endsWith('.tmp'));
+const retired = async f => (await readdir(path.dirname(f.file))).filter(name => name.includes('.retired-'));
+
+test('a layout change between the two pre-launch reads starts again from a fresh read and opens once', async t => {
+  for (const [placement, lost] of [['coordinator-tab', 1], ['new-tab', 1], ['coordinator-tab', CORE_CONFLICT_ATTEMPTS - 1]]) {
+    const f = await fixture(t); f.options.placement = placement;
+    changeAfterRead(f, read => everyAttempt(read) && read < 2 * lost);
+    const opened = await ensureCoreMonitorPane(f.options);
+    assert.match(opened.outcome, /monitor attached/);
+    // Each attempt is two reads; then one read for the attachment and one to confirm it.
+    assert.equal(f.calls.filter(c => c.method === 'doc.get').length, 2 * (lost + 1) + 2);
+    assert.deepEqual(f.mutations().map(c => c.method), ['terminal.run', 'doc.set']);
+    const owner = await f.ledger();
+    assert.equal(owner.stage, 'submitted');
+    // The launched terminal carries the token of the record that is kept, not of a superseded one.
+    assert.equal(f.calls.find(c => c.method === 'terminal.run').params.labels[tokenLabel], owner.token);
+    assert.equal(f.calls.find(c => c.method === 'doc.set').params.version, 5 + lost);
+    assert.equal(f.value.spaces[0].tabs[1].name, `Renamed ${lost}`); assert.equal(f.value.metadata.concurrent, lost);
+    assert.deepEqual(await leftovers(f), []); assert.deepEqual(await retired(f), []);
+    f.after = undefined; f.calls.length = 0;
+    assert.match((await ensureCoreMonitorPane(f.options)).outcome, /existing owned/);
+    assert.deepEqual(f.mutations(), []);
+  }
+});
+
+test('a layout that changes on every attempt gives up without creating anything or blocking the next open', async t => {
+  for (const earlier of ['none', 'closed']) {
+    const f = await fixture(t);
+    if (earlier === 'closed') { await ensureCoreMonitorPane(f.options); await closeCoreMonitorPane(f.options); f.calls.length = 0; }
+    changeAfterRead(f, everyAttempt);
+    await assert.rejects(ensureCoreMonitorPane(f.options), error => {
+      assert.match(error.message, /layout changed before launch on each of 4 attempts; nothing was created/);
+      assert.doesNotMatch(error.message, /may remain/);
+      return true;
+    });
+    assert.equal(f.calls.filter(c => c.method === 'doc.get').length, 2 * CORE_CONFLICT_ATTEMPTS);
+    assert.deepEqual(f.mutations(), []);
+    await noRecord(f); assert.deepEqual(await leftovers(f), []);
+    f.after = undefined; f.calls.length = 0;
+    await ensureCoreMonitorPane(f.options);
+    assert.equal((await f.ledger()).stage, 'submitted');
+    assert.deepEqual(f.mutations().map(c => c.method), ['terminal.run', 'doc.set']);
+  }
+});
+
+test('a failure after the saved intent and before terminal.run leaves nothing that blocks the next open', async t => {
+  // Each mode strikes after the run_pending record is on disk and before terminal.run is sent.
+  const modes = {
+    'caller moved': { strike: f => { f.caller.created_ms++; }, message: /caller moved or identity changed/ },
+    'core switched': { strike: f => { f.core = 'switched-core'; }, message: /core identity changed/, restore: f => { f.core = 'permanent-core-a'; } },
+    'layout became unsupported': { strike: f => { f.value.spaces[0].tabs[1].root.type = 'stack'; }, message: /unsupported tab root/, restore: f => { f.value.spaces[0].tabs[1].root.type = 'row'; } },
+    'read failed': { strike: () => { throw new Error('connection lost'); }, message: /connection lost/ },
+    'request superseded': { strike: f => { f.stale = true; }, message: /superseded/, restore: f => { f.stale = false; } },
+    // Not at a read: the validity check immediately before terminal.run would be sent.
+    'superseded at submission': { atSubmission: true, message: /superseded/ },
+  };
+  for (const [name, mode] of Object.entries(modes)) {
+    const f = await fixture(t);
+    let saved, callerReads = 0, checks;
+    f.options.assertCurrent = () => { if (f.stale || (checks !== undefined && ++checks === 2)) throw new Error('Automatic monitor request superseded'); };
+    f.before = async (method, params) => {
+      // The record is saved between the first status check of the operation and this second one.
+      if (method === 'server.status' && f.calls.filter(c => c.method === 'server.status').length === 2) {
+        saved = (await f.ledger()).stage;
+        if (!mode.atSubmission) mode.strike(f);
+      }
+    };
+    f.after = (method, params) => {
+      // The caller is read twice per attempt; the second read is the last request before terminal.run.
+      if (mode.atSubmission && method === 'terminal.get' && params.terminal === 't1' && ++callerReads === 2) checks = 0;
+    };
+    await assert.rejects(ensureCoreMonitorPane(f.options), error => {
+      assert.match(error.message, mode.message, name); assert.doesNotMatch(error.message, /may remain/, name);
+      return true;
+    });
+    assert.equal(saved, 'run_pending', name);
+    assert.deepEqual(f.mutations(), [], name);
+    await noRecord(f); assert.deepEqual(await leftovers(f), [], name);
+    f.before = f.after = undefined; checks = undefined; mode.restore?.(f); f.calls.length = 0;
+    await ensureCoreMonitorPane(f.options);
+    assert.equal((await f.ledger()).stage, 'submitted', name);
+    assert.deepEqual(f.mutations().map(c => c.method), ['terminal.run', 'doc.set'], name);
+  }
+});
+
+test('stale-record recovery archives the old record exactly once when the open starts again or gives up', async t => {
+  for (const mode of ['starts again', 'gives up']) {
+    const f = await fixture(t); await ensureCoreMonitorPane(f.options);
+    const old = await f.ledger();
+    f.monitor = undefined; f.value = layout(); f.calls.length = 0;
+    changeAfterRead(f, mode === 'starts again' ? read => read === 1 : everyAttempt);
+    if (mode === 'starts again') await ensureCoreMonitorPane(f.options);
+    else { await assert.rejects(ensureCoreMonitorPane(f.options), /nothing was created/); await noRecord(f); }
+    const archived = await retired(f);
+    assert.equal(archived.length, 1);
+    assert.deepEqual(JSON.parse(await readFile(path.join(path.dirname(f.file), archived[0]), 'utf8')), old);
+    f.after = undefined;
+    await ensureCoreMonitorPane(f.options);
+    const owner = await f.ledger();
+    assert.equal(owner.stage, 'submitted'); assert.notEqual(owner.token, old.token);
+    assert.equal(f.calls.filter(c => c.method === 'terminal.run').length, 1);
+    assert.equal((await retired(f)).length, 1);
+  }
+});
+
 // Another writer lands first: the core refuses our doc.set and nothing of ours is stored.
 const contend = (f, rounds) => {
   let lost = 0;
@@ -344,7 +460,7 @@ test('fresh document preserves concurrent unrelated changes rather than writing 
   assert.equal(f.calls.find(c => c.method === 'doc.set').params.version, 6);
 });
 
-test('caller moving during creation or immediately before run is fenced without layout write', async t => {
+test('caller moving during creation is fenced without layout write; immediately before run nothing is created or kept', async t => {
   for (const moment of ['before', 'after']) {
     const f = await fixture(t); let documents = 0;
     f.after = method => {
@@ -355,6 +471,8 @@ test('caller moving during creation or immediately before run is fenced without 
     await assert.rejects(ensureCoreMonitorPane(f.options), /caller moved or identity changed/);
     assert.equal(f.calls.filter(c => c.method === 'doc.set').length, 0);
     assert.equal(f.calls.filter(c => c.method === 'terminal.run').length, moment === 'before' ? 0 : 1);
+    if (moment === 'before') await noRecord(f);
+    else assert.equal((await f.ledger()).stage, 'attach_pending');
   }
 });
 

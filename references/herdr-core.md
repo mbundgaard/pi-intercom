@@ -23,6 +23,13 @@ Unix uses an explicit `HC_SOCKET`, or the documented default endpoint only if no
 
 Monitor ownership is persisted separately from project configuration, with core/session/caller identities, a token, original argv and terminal creation timestamp. Open supports a top-quarter panel or separate tab without changing private focus state. Old legacy records cannot grant new-core ownership. Completed records matching the session are archived under the existing lock after new-core preflight succeeds, rather than blocking every startup. No old terminal is stopped or adopted. Submitted core records are similarly retired only after a successful complete inventory proves the terminal missing or finished and its layout reference is gone. Failed queries and uncertain launch/close intents never count as absence evidence.
 
+Monitor open saves its intent (`run_pending`) before it asks the core to create the terminal, then reads the layout a second time and compares it with the first read. Everything up to that request only reads the core and writes Intercom's own record, so two cases are handled without a fence:
+
+- The layout changed between the two reads (a worker tab was renamed, the app saved its layout): the open starts again from a fresh read, at most four attempts in total. Each new attempt replaces the record of the one before.
+- Any failure before the terminal request is sent (the fourth attempt also saw a change, the caller moved, the core changed or stopped answering, the request was superseded by a reload): the saved intent is removed, because nothing was created. The next open starts clean.
+
+From the moment the terminal request is sent, the record is a fence as before: a lost answer, a failed attachment or an unconfirmed layout write keeps `run_pending` or `attach_pending`, and later opens refuse until someone has inspected it. A process that dies between saving the intent and sending the request also leaves the record and the lock; that cannot be told apart from a lost answer and is not cleaned up automatically.
+
 Monitor close:
 1. Validate the owned terminal, pane, caller and complete descendant inventory.
 2. Refuse any observed live descendant, including one behind a finished intermediate parent.

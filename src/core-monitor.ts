@@ -2,7 +2,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { coreCall, withCoreSession, locateTerminalTab, retryCoreConflict, terminalAddress, type CoreCall } from './herdr-core.js';
+import { coreCall, withCoreSession, locateTerminalTab, retryCoreConflict, terminalAddress, CORE_CONFLICT_ATTEMPTS, type CoreCall } from './herdr-core.js';
 
 export type CoreMonitorPlacement = 'coordinator-tab' | 'new-tab';
 export interface CoreMonitorOptions {
@@ -135,7 +135,10 @@ function attach(value: any, owner: Owner, terminal: string) {
 /** Explicit open only. This edits the local core's machine-owned document; a
  * remote Windows app qualifies its IDs when projecting it. No app commands,
  * window launch, focus changes, terminal labels for auto-adoption, or retries
- * (other than recomputing a layout write the core refused as a version conflict).
+ * (other than recomputing a layout write the core refused as a version conflict,
+ * and starting the read-only preparation again when the layout changed during it).
+ * Until terminal.run is submitted nothing exists outside this folder: a failure
+ * before that point removes the intent it saved; from that point on it is a fence.
  * Success proves shared data, NOT attached-window rendering or process readiness. */
 export async function ensureCoreMonitorPane(options: CoreMonitorOptions): Promise<CoreMonitorResult> {
   if (!['coordinator-tab', 'new-tab'].includes(options.placement ?? '')) throw fail('explicit monitor placement required');
@@ -174,14 +177,14 @@ export async function ensureCoreMonitorPane(options: CoreMonitorOptions): Promis
   try { handle = await open(lock, 'wx', 0o600); await handle.close(); }
   catch { throw fail(`monitor locked; inspect ${lock}; no automatic recovery`); }
   let state: Owner | undefined;
-  let retire = false, creationAttempted = false;
+  let retire = false, intentSaved = false, creationAttempted = false;
   const save = async () => {
     check();
     const temporary = `${file}.${randomUUID()}.tmp`;
     try {
       const output = await open(temporary, 'wx', 0o600);
       try { await output.writeFile(JSON.stringify(state)); await output.sync(); } finally { await output.close(); }
-      check(); await rename(temporary, file);
+      check(); await rename(temporary, file); intentSaved = true;
       // fsync the rename on Unix. Windows cannot open directories for fsync;
       // it still gets the flushed file + same-directory atomic rename ledger.
       if (process.platform !== 'win32') {
@@ -214,64 +217,75 @@ export async function ensureCoreMonitorPane(options: CoreMonitorOptions): Promis
         if (state.stage !== 'submitted') throw fail(`partial launch (${state.stage}); inspect manually, no retry or duplicate`);
       }
     }
-    const record = await call('terminal.get', { terminal: caller });
-    const snapshot = await call('doc.get', { name: 'herdr-app' });
-    const value = layout(snapshot);
-    const at = callerAt(record, value, caller);
-    const inventory = await call('terminal.list', { all: false, labels: { [scopeLabel]: scope } });
-    if (!Array.isArray(inventory?.terminals) || inventory.terminals.some((t: any) => !text(t?.address) || t.labels?.[scopeLabel] !== scope) ||
-        new Set(inventory.terminals.map((t: any) => t.address)).size !== inventory.terminals.length) throw fail('ambiguous monitor inventory');
-    if (state && inventory.terminals.length === 0) {
-      sameCaller(state, record, value);
-      const references = (node: any): boolean => node.id === state!.pane || node.content?.terminal === state!.terminal || (node.children ?? []).some(references);
-      const referenced = value.spaces.some((s: any) => s.tabs.some((t: any) => references(t.root)));
-      if (!referenced) {
-        // A complete successful inventory is absence evidence. RPC failures are
-        // not. Include finished records so a hidden live process is not lost.
-        const all = await call('terminal.list', { all: true });
-        if (!Array.isArray(all?.terminals) || all.hidden_finished !== 0 || all.terminals.length > 4096 ||
-            all.terminals.some((t: any) => !text(t?.address) || !['live', 'finished'].includes(t.state)) ||
-            new Set(all.terminals.map((t: any) => t.address)).size !== all.terminals.length) throw fail('ambiguous complete monitor inventory');
-        const old = all.terminals.find((t: any) => t.address === state!.terminal);
-        if (old && (old.state !== 'finished' || old.created_ms !== state.created)) throw fail('monitor still exists or identity changed');
-        if (all.terminals.some((t: any) => t.state === 'live' && t.labels?.[scopeLabel] === scope)) throw fail('monitor inventory changed');
-        await sameCore();
-        retire = true; state = undefined;
+    let at: ReturnType<typeof callerAt>;
+    // Everything before terminal.run only reads the core and writes this call's
+    // own record. The layout may change between an attempt's two reads (a tab is
+    // renamed, the app saves): start again from a fresh read, a bounded number
+    // of times. The next attempt replaces the superseded record.
+    for (let remaining = CORE_CONFLICT_ATTEMPTS; ;) {
+      const record = await call('terminal.get', { terminal: caller });
+      const snapshot = await call('doc.get', { name: 'herdr-app' });
+      const value = layout(snapshot);
+      at = callerAt(record, value, caller);
+      const inventory = await call('terminal.list', { all: false, labels: { [scopeLabel]: scope } });
+      if (!Array.isArray(inventory?.terminals) || inventory.terminals.some((t: any) => !text(t?.address) || t.labels?.[scopeLabel] !== scope) ||
+          new Set(inventory.terminals.map((t: any) => t.address)).size !== inventory.terminals.length) throw fail('ambiguous monitor inventory');
+      if (state && inventory.terminals.length === 0) {
+        sameCaller(state, record, value);
+        const references = (node: any): boolean => node.id === state!.pane || node.content?.terminal === state!.terminal || (node.children ?? []).some(references);
+        const referenced = value.spaces.some((s: any) => s.tabs.some((t: any) => references(t.root)));
+        if (!referenced) {
+          // A complete successful inventory is absence evidence. RPC failures are
+          // not. Include finished records so a hidden live process is not lost.
+          const all = await call('terminal.list', { all: true });
+          if (!Array.isArray(all?.terminals) || all.hidden_finished !== 0 || all.terminals.length > 4096 ||
+              all.terminals.some((t: any) => !text(t?.address) || !['live', 'finished'].includes(t.state)) ||
+              new Set(all.terminals.map((t: any) => t.address)).size !== all.terminals.length) throw fail('ambiguous complete monitor inventory');
+          const old = all.terminals.find((t: any) => t.address === state!.terminal);
+          if (old && (old.state !== 'finished' || old.created_ms !== state.created)) throw fail('monitor still exists or identity changed');
+          if (all.terminals.some((t: any) => t.state === 'live' && t.labels?.[scopeLabel] === scope)) throw fail('monitor inventory changed');
+          await sameCore();
+          retire = true; state = undefined;
+        }
       }
-    }
-    if (state) {
-      if (inventory.terminals.length !== 1 || inventory.terminals[0].address !== state.terminal) throw fail('owned monitor inventory missing or ambiguous; no duplicate');
-      sameCaller(state, record, value);
-      monitorIdentity(await call('terminal.get', { terminal: state.terminal }), state);
-      ownedPane(value, state);
+      if (state) {
+        if (inventory.terminals.length !== 1 || inventory.terminals[0].address !== state.terminal) throw fail('owned monitor inventory missing or ambiguous; no duplicate');
+        sameCaller(state, record, value);
+        monitorIdentity(await call('terminal.get', { terminal: state.terminal }), state);
+        ownedPane(value, state);
+        await sameCore();
+        return { outcome: 'existing owned monitor preserved; readiness and remote rendering not checked', pane: state.pane, terminal: state.terminal };
+      }
+      if (inventory.terminals.length) throw fail('unowned monitor terminal exists; no adoption or duplicate');
+      const hasMarker = (node: any): boolean => [title, `${title} [${options.sessionId}]`].includes(node.title) || (node.children ?? []).some(hasMarker);
+      if (at.space.tabs.some((t: any) => t.name === title || hasMarker(t.root))) throw fail('unowned monitor layout marker exists in caller space');
+      if (options.placement === 'coordinator-tab' && (at.tab.root.hidden === true || at.tab.root.min != null || at.tab.root.max != null || at.tab.root.size != null)) throw fail('constrained caller root cannot guarantee quarter-height placement');
+      await access(options.script); await access(node); check();
+      if (retire) {
+        await sameCore(); check();
+        await rename(file, `${file}.retired-${randomUUID()}`);
+        retire = false; // Once: from here the file is this call's own intent.
+        check();
+      }
+      state = {
+        version: 2, backend: 'herdr-core', root, sessionId: options.sessionId, core, caller, callerCreated: record.created_ms,
+        space: at.space.id, callerTab: at.tab.id, callerPane: at.pane.id, placement: options.placement!, scope, token: uuid(),
+        argv: [node, options.script, '--root', root],
+        pane: `p${uuid()}`, tab: options.placement === 'new-tab' ? `tb${uuid()}` : at.tab.id, lower: `s${uuid()}`, stage: 'run_pending',
+      };
+      // Validate structure/size/collisions before any external effect. t + 255
+      // characters reserves more space than a normal core-issued address needs.
+      attach(structuredClone(value), state, `t${'z'.repeat(255)}`);
+      await save(); // Durable intent MUST precede terminal.run, including timeouts.
       await sameCore();
-      return { outcome: 'existing owned monitor preserved; readiness and remote rendering not checked', pane: state.pane, terminal: state.terminal };
+      const before = await call('doc.get', { name: 'herdr-app' });
+      sameCaller(state, await call('terminal.get', { terminal: caller }), layout(before));
+      if (isDeepStrictEqual(before, snapshot)) break;
+      if (--remaining <= 0) throw fail(`layout changed before launch on each of ${CORE_CONFLICT_ATTEMPTS} attempts; nothing was created`);
+      state = undefined;
     }
-    if (inventory.terminals.length) throw fail('unowned monitor terminal exists; no adoption or duplicate');
-    const hasMarker = (node: any): boolean => [title, `${title} [${options.sessionId}]`].includes(node.title) || (node.children ?? []).some(hasMarker);
-    if (at.space.tabs.some((t: any) => t.name === title || hasMarker(t.root))) throw fail('unowned monitor layout marker exists in caller space');
-    if (options.placement === 'coordinator-tab' && (at.tab.root.hidden === true || at.tab.root.min != null || at.tab.root.max != null || at.tab.root.size != null)) throw fail('constrained caller root cannot guarantee quarter-height placement');
-    await access(options.script); await access(node); check();
-    if (retire) {
-      await sameCore(); check();
-      await rename(file, `${file}.retired-${randomUUID()}`);
-      check();
-    }
-    state = {
-      version: 2, backend: 'herdr-core', root, sessionId: options.sessionId, core, caller, callerCreated: record.created_ms,
-      space: at.space.id, callerTab: at.tab.id, callerPane: at.pane.id, placement: options.placement!, scope, token: uuid(),
-      argv: [node, options.script, '--root', root],
-      pane: `p${uuid()}`, tab: options.placement === 'new-tab' ? `tb${uuid()}` : at.tab.id, lower: `s${uuid()}`, stage: 'run_pending',
-    };
-    // Validate structure/size/collisions before any external effect. t + 255
-    // characters reserves more space than a normal core-issued address needs.
-    attach(structuredClone(value), state, `t${'z'.repeat(255)}`);
-    await save(); // Durable intent MUST precede terminal.run, including timeouts.
-    await sameCore();
-    const before = await call('doc.get', { name: 'herdr-app' });
-    sameCaller(state, await call('terminal.get', { terminal: caller }), layout(before));
-    if (!isDeepStrictEqual(before, snapshot)) throw fail('layout changed before launch; no automatic retry');
-    creationAttempted = true;
+    // Checked first, so a call invalidated here is not counted as a submission.
+    check(); creationAttempted = true;
     const created = await call('terminal.run', {
       argv: state.argv, cwd: root, caller, parent: caller, outlive_parent: true,
       no_notify: true, keep: false, rm: false, wait: false,
@@ -309,6 +323,9 @@ export async function ensureCoreMonitorPane(options: CoreMonitorOptions): Promis
     state.stage = 'submitted'; await save();
     return { outcome: 'monitor attached in shared layout; readiness and remote Windows rendering not verified', pane: state.pane, terminal: state.terminal };
   } catch (error) {
+    // terminal.run was never submitted, so the intent this call saved fences
+    // nothing and must not block later opens. If removal fails, it stays a fence.
+    if (intentSaved && !creationAttempted) await unlink(file).catch(() => {});
     const reason = error instanceof Error ? error.message.replace(/^Intercom core monitor: /, '') : String(error);
     throw fail(creationAttempted ? `${reason}. Terminal ${state?.terminal ?? 'unknown'} may remain; no automatic cleanup or retry.` : reason);
   } finally { await unlink(lock).catch(() => {}); }
