@@ -1,5 +1,6 @@
 import test from 'node:test';
 import { workspaceFields, fakeWorkspace } from './workspace-fixture.mjs';
+import { logWritersClosed } from './log-teardown.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, stat, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -112,6 +113,29 @@ test('blocked observer has bounded queue and cannot delay communication or excee
   await f.finish();
   const log = await records(f.root);
   assert.ok(log.events.length <= 10, 'two writers each retain at most in-flight plus four queued records');
+});
+
+test('runtime close is bounded and can return before its log writer finishes; teardown waits for the writer itself', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  class SlowObserver extends LocalObserver { async append(file, line) { await gate; await super.append(file, line); } }
+  const f = await fixture(t, (root, id) => new SlowObserver(root, id));
+  const logs = path.join(f.root, LOG_DIRECTORY), writers = async () => (await readdir(logs).catch(() => [])).filter(name => LOG_FILE_PATTERN.test(name));
+  try {
+    const c = await f.start('coordinator');
+    await c.runtime.close(); // Returns although the writer is blocked: the shutdown bound.
+    assert.deepEqual(await writers(), [], 'the writer has not written or closed its file yet');
+    let finished = false;
+    const waiting = logWritersClosed().then(() => { finished = true; });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(finished, false, 'the helper is still waiting after runtime close returned');
+    release();
+    await waiting;
+    // Only now is the folder quiet: the writer appended after close() and renamed its file last.
+    const names = await writers();
+    assert.equal(names.length, 1); assert.match(names[0], /\.closed$/);
+    assert.match((await records(f.root)).text, /"event":"runtime\.closed"/);
+  } finally { release(); }
 });
 
 test('rotated logs stay bounded, remain metadata-only, and snapshot reads preserve the newest evidence', async t => {

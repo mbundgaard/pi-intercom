@@ -1,5 +1,6 @@
 import test from 'node:test';
 import { workspaceFields, fakeWorkspace } from './workspace-fixture.mjs';
+import { logWritersClosed } from './log-teardown.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, rename, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -42,7 +43,7 @@ async function setup(t) {
     const runtime = new Intercom(host, options); all.push(runtime); await runtime.start();
     return { runtime, host, messages, notices, names, tabs };
   }
-  t.after(async () => { for (const r of all) await r.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { for (const r of all) await r.close(); await logWritersClosed(); await rm(root, { recursive: true, force: true }); });
   return { start, endpoints, wire, launches, root };
 }
 async function publicationFixture(t, options) {
@@ -246,7 +247,7 @@ test('a failed coordinator tab rename gives one notice and never blocks start or
 test('a session that becomes coordinator through activation names its tab; none multiplexer and tab-less hosts do nothing', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'intercom-activation-'));
   const tabs = [], names = [], runtimes = [];
-  t.after(async () => { for (const r of runtimes) await r.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { for (const r of runtimes) await r.close(); await logWritersClosed(); await rm(root, { recursive: true, force: true }); });
   const listen = async () => ({ port: 31000, close: async () => {} });
   const host = extra => ({ cwd: root, sessionId: () => 'activated', busy: () => false, deliver() {}, notify() {},
     setName: async name => { names.push(name); }, setTabName: async name => { tabs.push(name); }, ...extra });

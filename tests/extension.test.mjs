@@ -1,5 +1,6 @@
 import test from 'node:test';
 import { workspaceFields, createGitWorkspace, git } from './workspace-fixture.mjs';
+import { logWritersClosed } from './log-teardown.mjs';
 import assert from 'node:assert/strict';
 import extension from '../dist/index.js';
 import { AgentSession } from '@earendil-works/pi-coding-agent';
@@ -40,6 +41,7 @@ async function adapter(t, { repository = true } = {}) {
     finally {
       for (const key of Object.keys(process.env)) if (key.startsWith('HC_') || key.startsWith('HERDR_')) delete process.env[key];
       for (const [key, value] of inheritedHerdr) if (value !== undefined) process.env[key] = value;
+      await logWritersClosed();
       await rm(root, { recursive: true, force: true });
     }
   });

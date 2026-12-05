@@ -1,5 +1,6 @@
 import test from 'node:test';
 import { workspaceFields, fakeWorkspace } from './workspace-fixture.mjs';
+import { logWritersClosed } from './log-teardown.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,6 +25,7 @@ async function fixture(t) {
   t.after(async () => {
     for (const runtime of runtimes) await runtime.close();
     for (const endpoint of extraEndpoints) await endpoint.close();
+    await logWritersClosed();
     await rm(root, { recursive: true, force: true });
   });
   async function start(id) {

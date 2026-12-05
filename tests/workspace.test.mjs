@@ -9,6 +9,7 @@ import { Intercom } from '../dist/runtime.js';
 import { renderMonitor } from '../dist/monitor-view.js';
 import { workerStatusPage } from '../dist/worker-status.js';
 import { createGitWorkspace, workspaceFields, git } from './workspace-fixture.mjs';
+import { logWritersClosed } from './log-teardown.mjs';
 
 async function repository(t) {
   const base = await mkdtemp(path.join(tmpdir(), 'intercom-workspace-'));
@@ -28,7 +29,8 @@ async function plainFolder(t) {
 }
 async function runtimes(t, options = {}, folder = repository) {
   const all = [], checks = [], messages = [], launches = [];
-  t.after(async () => { for (const runtime of all) await runtime.close(); });
+  // Registered before the folder's removal hook, so the log writers finish first.
+  t.after(async () => { for (const runtime of all) await runtime.close(); await logWritersClosed(); });
   const f = await folder(t);
   await new ConfigStore(f.root).initialize('c', 12345);
   const shared = { launch: async request => { launches.push(request); return { launched: true }; },
