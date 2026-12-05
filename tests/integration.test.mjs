@@ -33,13 +33,14 @@ async function setup(t) {
     launch: async r => { launches.push(r); return { launched: true }; },
     probe: async agent => ({ sessionId: agent.sessionId, state: 'disconnected', checkedAt: new Date().toISOString(), reason: 'refused' }),
   };
-  async function start(id) {
-    const messages = [], notices = [], names = [];
+  async function start(id, extra = {}) {
+    const messages = [], notices = [], names = [], tabs = [];
     const host = { cwd: root, sessionId: () => id, busy: () => false,
       deliver: (text, busy) => messages.push({ text, busy }), setName: async name => { names.push(name); }, notify: text => notices.push(text),
-      abort: () => assert.fail('must not abort'), shutdown: () => assert.fail('must not shutdown') };
+      setTabName: async name => { tabs.push(name); },
+      abort: () => assert.fail('must not abort'), shutdown: () => assert.fail('must not shutdown'), ...extra };
     const runtime = new Intercom(host, options); all.push(runtime); await runtime.start();
-    return { runtime, host, messages, notices, names };
+    return { runtime, host, messages, notices, names, tabs };
   }
   t.after(async () => { for (const r of all) await r.close(); await rm(root, { recursive: true, force: true }); });
   return { start, endpoints, wire, launches, root };
@@ -217,6 +218,51 @@ test('anonymous registration explicitly hands ID/port/directory to agent, config
   assert.equal(w.runtime.responsibility, undefined); assert.equal(w.messages.length, 0);
   await c.runtime.tool('reload_worker', { to: 'bUILDER' });
   assert.equal(w.runtime.responsibility.description, 'Remit'); assert.deepEqual(w.names, ['Builder']); assert.equal(w.messages.length, 0);
+});
+test('coordinator names only its Herdr tab Main on start and reload; workers keep their configured name', async t => {
+  const f = await setup(t), c = await f.start('c');
+  assert.deepEqual(c.tabs, ['Main']); assert.deepEqual(c.names, [], 'the Pi session name stays the user\'s');
+  await c.runtime.reload();
+  assert.deepEqual(c.tabs, ['Main', 'Main']); assert.deepEqual(c.names, []);
+  const w = await f.start('w');
+  await c.runtime.tool('configure_worker', { ...workspaceFields, sessionId: 'w', port: w.runtime.endpoint.port, projectDirectory: '.', name: 'Builder', description: 'Remit' });
+  await c.runtime.tool('reload_worker', { to: 'Builder' });
+  assert.deepEqual(w.names, ['Builder']); assert.deepEqual(w.tabs, [], 'a worker tab is named after the worker, through setName');
+  assert.deepEqual(c.tabs, ['Main', 'Main']);
+});
+test('a failed coordinator tab rename gives one notice and never blocks start or reload', async t => {
+  const f = await setup(t);
+  const c = await f.start('c', { setTabName: async () => { throw new Error('layout unavailable'); } });
+  const failed = () => c.notices.filter(n => /Coordinator tab was not renamed to Main: layout unavailable/.test(n));
+  assert.equal(failed().length, 1);
+  assert.equal(c.runtime.responsibility.name, 'Coordinator');
+  assert.equal(c.notices.some(n => /synchronization failed/.test(n)), false);
+  assert.equal(c.notices.filter(n => /Intercom Coordinator ready/.test(n)).length, 1);
+  assert.equal(c.notices.filter(n => /responsibility loaded/.test(n)).length, 1);
+  await c.runtime.reload();
+  assert.equal(failed().length, 2); assert.equal(c.runtime.responsibility.name, 'Coordinator');
+  await c.runtime.tool('list', {});
+});
+test('a session that becomes coordinator through activation names its tab; none multiplexer and tab-less hosts do nothing', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'intercom-activation-'));
+  const tabs = [], names = [], runtimes = [];
+  t.after(async () => { for (const r of runtimes) await r.close(); await rm(root, { recursive: true, force: true }); });
+  const listen = async () => ({ port: 31000, close: async () => {} });
+  const host = extra => ({ cwd: root, sessionId: () => 'activated', busy: () => false, deliver() {}, notify() {},
+    setName: async name => { names.push(name); }, setTabName: async name => { tabs.push(name); }, ...extra });
+  // No config yet: this start creates it, as intercom_activate does.
+  const activated = new Intercom(host(), { launch: async () => assert.fail('no launch'), listen }); runtimes.push(activated);
+  await activated.start();
+  assert.equal((await activated.state()).me.coordinator, true);
+  assert.deepEqual(tabs, ['Main']); assert.deepEqual(names, []);
+  await activated.tool('set_multiplexer', { multiplexer: 'none' });
+  await activated.reload();
+  assert.deepEqual(tabs, ['Main'], 'none multiplexer: the coordinator tab is left alone');
+  await activated.tool('set_multiplexer', { multiplexer: 'herdr' });
+  await activated.close();
+  const plain = new Intercom(host({ setTabName: undefined }), { launch: async () => assert.fail('no launch'), listen }); runtimes.push(plain);
+  await plain.start();
+  assert.equal(plain.responsibility.name, 'Coordinator'); assert.deepEqual(tabs, ['Main']);
 });
 test('worker status reads local JSON without sending messages or probing workers', async t => {
   const { c, w, start, wire } = await configured(t);

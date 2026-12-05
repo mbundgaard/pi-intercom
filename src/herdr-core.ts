@@ -308,7 +308,7 @@ export function locateTerminalTab(document: any, terminal: string): { space: any
  * Success proves shared state, not that an attached Windows window has rendered it. */
 export async function renameCoreTab(terminal: string, name: string, call?: CoreCall): Promise<void> {
   terminalAddress(terminal);
-  if (typeof name !== 'string' || !name.trim() || name.length > 128 || /[\x00-\x1f\x7f]/.test(name)) throw failure('invalid worker tab name');
+  if (typeof name !== 'string' || !name.trim() || name.length > 128 || /[\x00-\x1f\x7f]/.test(name)) throw failure('invalid tab name');
   // Default production rename is one operation, never a chain of reconnecting calls.
   // An injected call remains supported for tests or an enclosing withCoreSession.
   if (!call || call === coreCall) return withCoreSession(session => renameCoreTab(terminal, name, session));
@@ -316,7 +316,7 @@ export async function renameCoreTab(terminal: string, name: string, call?: CoreC
 }
 async function renameCoreTabOnce(terminal: string, name: string, call: CoreCall): Promise<void> {
   const record = await call('terminal.get', { terminal });
-  if (record?.address !== terminal || record.state !== 'live' || !Number.isSafeInteger(record.created_ms) || record.created_ms <= 0) throw failure('worker terminal identity is not live');
+  if (record?.address !== terminal || record.state !== 'live' || !Number.isSafeInteger(record.created_ms) || record.created_ms <= 0) throw failure('terminal identity is not live');
   const snapshot = await call('doc.get', { name: 'herdr-app' });
   if (!Number.isSafeInteger(snapshot?.version) || snapshot.version < 0 || !snapshot.value) throw failure('app layout unavailable');
   const value = structuredClone(snapshot.value);

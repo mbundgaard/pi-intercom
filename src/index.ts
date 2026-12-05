@@ -144,6 +144,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
       // stale before Pi checks it. Pi still starts a normal turn when idle.
       deliver: content => pi.sendUserMessage(content, { deliverAs: 'steer' }),
       setName: async name => { if (pi.getSessionName() !== name) pi.setSessionName(name); await launcher.syncName(name); },
+      setTabName: name => launcher.syncTabName(name),
       applyModel: async selection => {
         if (started !== generation || !ctx.isIdle()) throw new Error('Intercom model selection requires the current idle session');
         const model = ctx.modelRegistry.find(selection.provider, selection.model);

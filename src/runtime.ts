@@ -26,9 +26,13 @@ export interface Host {
   busy(): boolean;
   deliver(text: string, busy: boolean): void;
   setName(name: string): Promise<void>;
+  /** Herdr tab title only, never the Pi session name. Absent or a no-op outside Herdr. */
+  setTabName?(name: string): Promise<void>;
   applyModel?(selection: ModelSelection): Promise<void>;
   notify(text: string): void;
 }
+/** The coordinator's Herdr tab always carries this name, so it is easy to find among worker tabs. */
+export const COORDINATOR_TAB = 'Main';
 export interface LaunchRequest { multiplexer: 'herdr' | 'none'; cwd: string; workspaceRoot: string; sessionId?: string }
 export interface MonitorRequest { root: string; sessionId: string; assertCurrent(): void }
 export interface MonitorOperations {
@@ -334,6 +338,14 @@ export class Intercom {
       return `Intercom NOT READY: ${reason}\nDo not continue assigned work. Report the configuration problem to the coordinator and wait for correction and successful reload. Do not guess a workspace or fall back to the project root.`;
     }
   }
+  /** Never blocks startup or configuration loading: one short notice, then continue. */
+  private async nameCoordinatorTab(assertValid: () => void): Promise<void> {
+    try { await this.host.setTabName?.(COORDINATOR_TAB); }
+    catch (error) {
+      assertValid();
+      this.host.notify(`Coordinator tab was not renamed to ${COORDINATOR_TAB}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   async reload(): Promise<void> {
     const generation = this.generation;
     const record = this.captureObserver();
@@ -349,8 +361,10 @@ export class Intercom {
       const selection = config.models?.[me.coordinator ? 'coordinator' : 'worker'];
       await this.applyConfiguredModel(selection);
       assertValid();
-      // Coordinator is a routing identity, not ownership of the user's Pi/tab title.
+      // Coordinator is a routing identity: its Pi session name stays the user's and
+      // only its Herdr tab is named. Workers take their configured name for both.
       if (!me.coordinator) await this.host.setName(me.name);
+      else if (config.multiplexer === 'herdr') await this.nameCoordinatorTab(assertValid);
       const fresh = await this.state();
       assertValid();
       if (!fresh.me || !sameResponsibility(me, fresh.me)) fail('configuration changed during reload; reload again when idle');

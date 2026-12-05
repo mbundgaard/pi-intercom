@@ -46,7 +46,7 @@ async function fixture(t) {
 test('real HTTP runtime registration, passive configure/reload, peer delivery and independent status', async t => {
   const f = await fixture(t), c = await f.start('coordinator'), a = await f.start('worker-a');
   assert.equal(c.messages.length, 1);
-  assert.deepEqual(c.names, [], 'coordinator startup must not rename the Pi session or Herdr tab');
+  assert.deepEqual(c.names, [], 'coordinator startup must not rename the Pi session');
   let existingTitle = 'User project session';
   c.host.setName = async name => { existingTitle = name; };
   await c.runtime.reload();

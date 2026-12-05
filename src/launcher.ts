@@ -116,5 +116,11 @@ export function launchers(options: LauncherOptions) {
     if (typeof tab !== 'string') fail('Herdr current-pane response missing tab_id; tab name not synchronized');
     await exec('herdr', ['tab', 'rename', tab, name]);
   }
-  return { launch, syncName };
+  /** Coordinator tab: current Herdr core only. Its document shows the present name, so
+   * an unchanged tab is never rewritten; the legacy CLI has no such read and is left
+   * alone. Outside Herdr this does nothing. */
+  async function syncTabName(name: string): Promise<void> {
+    if (env.HC_TERMINAL_ID !== undefined) await renameCoreTab(env.HC_TERMINAL_ID, name, options.coreCall);
+  }
+  return { launch, syncName, syncTabName };
 }

@@ -214,6 +214,21 @@ test('HC preserves root isolation and resume storage checks before API access', 
   await assert.rejects(strict.launch({ ...request, multiplexer: 'none' }), /No terminal fallback/);
 });
 
+test('coordinator tab sync writes through the core only when the name differs, and is inert outside current Herdr', async () => {
+  const f = mock({ 'doc.set': (params, m) => { assert.equal(params.version, m.version); m.value = clone(params.value); return { version: ++m.version }; } });
+  await f.launcher().syncTabName('Main');
+  assert.deepEqual(f.mutations().map(c => c.method), ['doc.set']);
+  assert.equal(f.value.spaces[0].tabs[0].name, 'Main'); assert.deepEqual(f.value.metadata, { preserve: true });
+  f.calls.length = 0;
+  await f.launcher().syncTabName('Main');
+  assert.deepEqual(f.calls.map(c => c.method), ['terminal.get', 'doc.get'], 'already Main: reads only');
+  // Legacy Herdr CLI context, or no Herdr at all: no core call and no CLI.
+  for (const env of [{ HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'legacy', HERDR_PANE_ID: 'old-pane' }, {}]) {
+    await launchers({ ...options, env }).syncTabName('Main');
+  }
+  await assert.rejects(launchers({ ...options, coreCall: async () => { throw new Error('core unavailable'); } }).syncTabName('Main'), /core unavailable/);
+});
+
 test('HC name sync uses core layout identity and never falls back to legacy or labels', async () => {
   let calls = 0;
   const adapter = launchers({ ...options, coreCall: async method => {

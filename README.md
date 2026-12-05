@@ -30,7 +30,7 @@ The value is the loop: **delegate → report back → evaluate → decide the ne
 
 > **Coordination is event-driven.** Nothing is injected into the coordinator's context on a timer. The coordinator is woken only by a worker report, a worker message, or one notice when a worker stops without reporting.
 
-> **0.6.1:** Linux Herdr background save-handoff-and-close workflow, with saved public summaries in config and monitor/JSON details. Empty rosters no longer open a monitor; coordinator session/tab names are preserved.
+> **0.6.1:** Linux Herdr background save-handoff-and-close workflow, with saved public summaries in config and monitor/JSON details. Empty rosters no longer open a monitor; the coordinator's Pi session name is preserved.
 
 For potential next steps, see [Improvement topics](references/roadmap.md). These are proposals for discussion, not implemented features or release commitments.
 
@@ -168,7 +168,7 @@ Old entries missing either workspace field remain readable and unchanged; they d
 
 ## Tools and permissions
 
-Every tool rereads current config and checks the live Pi session ID. Names are case-insensitive for lookup/uniqueness; display capitalization is preserved. `Coordinator` is reserved for internal configuration/routing. The coordinator's existing Pi session name and Herdr tab title are preserved; only worker sessions are synchronized to their configured names.
+Every tool rereads current config and checks the live Pi session ID. Names are case-insensitive for lookup/uniqueness; display capitalization is preserved. `Coordinator` is reserved for internal configuration/routing. The coordinator's existing Pi session name is preserved; inside current Herdr its tab is named `Main`. Worker sessions and tabs are synchronized to their configured names.
 
 | Tool | Arguments | Permission / effect |
 |---|---|---|
@@ -268,7 +268,7 @@ The coordinator-only `intercom_configure_models` tool saves either or both field
 
 Intercom detects `HC_TERMINAL_ID` and uses Herdr's negotiated core protocol and advertised API methods. It does not pin or impose a minimum Herdr product release number. Worker launch checks the methods it needs before creating a terminal. The Windows UI can be local or connected to a Linux/Windows core. Worker creation/resume, actual tab names, and monitor layout use a single verified core connection and the machine-owned `herdr-app` document. This is a source-backed adapter for the **herdr-app 0.1.13 layout format**, not a public versioned tab API. Unsupported layouts (including stacks and terminal floats) fail closed. Shared-state confirmation is not proof that a remote window rendered it.
 
-Configured workers rename their own actual tab on startup/reload; the coordinator retains its title (for example, **Main**). New workers get a dedicated tab in the coordinator's space. No provider/model override or initial task is injected. Core launches retain independent worker lifetimes; creating a terminal is not proof of Pi readiness.
+Configured workers rename their own actual tab on startup/reload. The coordinator names its own tab **Main** on startup, Pi `/reload`, configuration reload and activation, so it is easy to find among worker tabs. It writes only when the tab has another name, never changes the Pi session name, and does nothing with the `none` multiplexer, the legacy backend or outside Herdr. If the rename fails, the coordinator shows one notice and starts normally. New workers get a dedicated tab in the coordinator's space. No provider/model override or initial task is injected. Core launches retain independent worker lifetimes; creating a terminal is not proof of Pi readiness.
 
 Unix connects directly to the existing core socket without starting a server. `HC_SOCKET` selects an explicit endpoint; otherwise documented default paths are used only when no core config file is present. If a config file could override the socket, set `HC_SOCKET` explicitly. Windows uses the reviewed existing-core status preflight; a core disappearing between preflight and connect is not an atomic no-autostart guarantee. Legacy `HERDR_*` support remains selected only by explicit legacy context, never as fallback after an HC error.
 
@@ -422,6 +422,7 @@ The tag-only workflow is a source change for future releases; historical tags re
 - The packaged rules are split into `rules.md` (common), `rules-worktrees.md` and `rules-shared-folder.md`; each session receives the common rules plus the file for the detected mode.
 - `rules.md` and the `intercom_configure_worker` description now ask for short worker names, ideally one word that says what the worker does, because the name is shown in tabs and in the worker overview. This is guidance only; nothing validates it.
 - Herdr layout changes made at the same moment no longer fail as "outcome uncertain". When the core refuses a layout write because another writer was first (a version conflict, which proves nothing was written), Intercom re-reads the layout, recomputes its change and tries again, up to four attempts. This covers tab renaming, worker tab attachment, monitor open/close and worker pane removal. Timeouts, dropped connections and every other rejection are still never replayed.
+- The coordinator's Herdr tab is now always named `Main`. This reverses the earlier decision to leave the coordinator's tab title alone; its Pi session name is still never changed. Worker tabs are unchanged.
 
 ### 0.13.0 — worker worktrees and operational rules
 
