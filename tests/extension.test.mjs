@@ -446,16 +446,20 @@ test('adapter always supplies steering: installed host keeps idle normal and han
   // fail if the pinned host changes this branch rather than testing stale copied behavior.
   const hostSource = await readFile(fileURLToPath(new URL('./core/agent-session.js', import.meta.resolve('@earendil-works/pi-coding-agent'))), 'utf8');
   assert.match(hostSource, /streamingBehavior: options\?\.deliverAs/);
-  const start = hostSource.indexOf('// If streaming, queue via steer()');
-  // Pi1.4 validates the model directly after the unchanged queue branch;
-  //0.84 flushed pending bash first. Accept only these known boundary markers.
-  const boundaries = ['// Flush any pending bash', '// Validate model'].map(marker => hostSource.indexOf(marker, start)).filter(index => index > start);
-  const end = boundaries.length ? Math.min(...boundaries) : -1;
+  // Pi 1.8 moved the queue branch out of prompt() into _queuePrompt() and enters it only
+  // behind an isStreaming guard (after input hooks and again after auth validation).
+  // Accept only that shape: every _queuePrompt call site must be such a guard.
+  const signature = '    async _queuePrompt(text, images, options) {\n';
+  const start = hostSource.indexOf(signature), end = hostSource.indexOf('\n    }\n', start);
   assert.ok(start >= 0 && end > start, 'installed prompt streaming branch must remain identifiable');
+  const guards = hostSource.match(/if \(this\.isStreaming\) \{\s*await this\._queuePrompt\(prepared\.text, prepared\.images, options\);\s*return;\s*\}/g) ?? [];
+  assert.ok(guards.length >= 1, 'installed prompt must queue only while streaming');
+  assert.equal(hostSource.split('this._queuePrompt(').length - 1, guards.length, 'unguarded installed queue call');
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
   const accept = new AsyncFunction('options', 'expandedText', 'currentImages',
-    `const preflightResult = undefined; ${hostSource.slice(start, end)} return 'normal idle prompt continues';`);
+    `const prepared = { text: expandedText, images: currentImages }; ${guards[0]} return 'normal idle prompt continues';`);
   const queued = [], host = { isStreaming: true,
+    _queuePrompt: new AsyncFunction('text', 'images', 'options', hostSource.slice(start + signature.length, end)),
     _queueSteer: async text => { queued.push(text); },
     _queueFollowUp: async () => assert.fail('must not switch to follow-up delivery') };
   await assert.rejects(accept.call(host, undefined, 'negative control'), /Agent is already processing/);
