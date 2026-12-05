@@ -9,17 +9,27 @@ const CHECK_TIMEOUT_MS = 3000;
 export interface WorkerWorkspace { worktree: string; branch: string }
 
 /**
- * Filesystem-only: any `.git` entry (directory or file) from the project folder up to the
- * filesystem root means worktrees mode. Git is deliberately not run, so a missing or failing
- * Git can never look like "not a repository" and silently remove worktree isolation.
- * Not cached: `git init` changes the mode on the next check. Any error except a missing
- * `.git` entry fails the caller; uncertainty is never shared-folder.
+ * Filesystem-only: from the project folder up to the filesystem root, a folder with a `.git`
+ * entry (directory or file), or a folder that is itself a Git directory, means worktrees mode.
+ * Git is deliberately not run, so a missing or failing Git can never look like "not a
+ * repository" and silently remove worktree isolation. Not cached: `git init` changes the mode
+ * on the next check. Any error except a missing entry fails the caller; uncertainty is never
+ * shared-folder.
+ *
+ * A bare repository with worktrees inside it has no `.git` entry. Git accepts a folder as a
+ * Git directory when it has a valid `HEAD` plus `objects` and `refs` it can enter. Only the
+ * presence of those three entries is checked here: everything Git accepts is then accepted,
+ * and a look-alike errs towards worktrees mode, where Git validation reports it as not ready.
  */
 export async function detectWorkspaceMode(root: string): Promise<WorkspaceMode> {
+  const present = async (folder: string, entry: string): Promise<boolean> => {
+    try { await lstat(path.join(folder, entry)); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+  };
   try {
     for (let current = await realpath(root); ; ) {
-      try { await lstat(path.join(current, '.git')); return 'worktrees'; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      if (await present(current, '.git')) return 'worktrees';
+      if (await present(current, 'HEAD') && await present(current, 'objects') && await present(current, 'refs')) return 'worktrees';
       const parent = path.dirname(current);
       if (parent === current) return 'shared-folder';
       current = parent;

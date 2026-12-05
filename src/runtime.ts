@@ -314,7 +314,11 @@ export class Intercom {
       assertValid();
       if (me.coordinator) {
         const identity = `Identity: ${me.name} (${me.sessionId}). Responsibility: ${me.description}.\nProject/configuration root: ${this.store.root}.`;
-        if (mode === 'shared-folder') return `${identity}\nWorkspace mode: shared-folder. The project folder is not a Git repository; workers have no worktree or branch and every session works directly in this folder.`;
+        if (mode === 'shared-folder') {
+          const leftover = config.agents.filter(a => !a.coordinator && (a.worktree !== undefined || a.branch !== undefined)).map(a => a.name);
+          return `${identity}\nWorkspace mode: shared-folder. The project folder is not a Git repository; workers have no worktree or branch and every session works directly in this folder.` +
+            (leftover.length ? `\nWorkers that still have a worktree or branch: ${JSON.stringify(leftover)}. They are not ready. Update each with intercom_configure_worker without worktree and branch, then call intercom_reload_worker. Do not assign work until configuration is successfully loaded.` : '');
+        }
         const missing = config.agents.filter(a => !a.coordinator && (!a.worktree || !a.branch)).map(a => a.name);
         return identity +
           (missing.length ? `\nWorkers with incomplete configuration: ${JSON.stringify(missing)}. Check their actual worktrees and branches, update each with intercom_configure_worker, then call intercom_reload_worker. Do not assign work until configuration is successfully loaded. Do not guess missing values; ask the user if they cannot be established.` : '');
