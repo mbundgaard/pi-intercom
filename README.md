@@ -91,7 +91,7 @@ The 0.1.2 update/reload and subsequent worker creation were observed live; compr
 When the coordinator sends a message with `intercom_send` and the last check is more than 24 hours old, Intercom checks in the background whether a newer release exists. The send itself is never delayed, failed or changed by the check. There are no settings for this.
 
 - **What triggers it:** only a coordinator `intercom_send`. The time of the last attempt is stored as `lastUpdateCheck` in `.pi-intercom/config.json`. It is written before the check, so an offline machine tries once a day, not on every send.
-- **What it contacts:** one request to `registry.npmjs.org` for the latest published version of `@comput/pi-intercom`, at most once a day per project. A failed, slow or unusable answer ends the check silently.
+- **What it contacts:** one request to `registry.npmjs.org` for the latest published version of `@comput/pi-intercom`, at most once a day per project. A failed, slow or unusable answer ends the check silently. When there is a newer version, the install additionally uses npm's configured registry through Pi.
 - **What it installs:** only a strictly newer version, and only this package. It runs the running Pi's own `pi update npm:@comput/pi-intercom` once, in the project folder, with no shell, no retry and a three-minute limit. Pi needs its npm command for that (`npm` on the PATH of the Pi process, or Pi's `npmCommand` setting). A pinned version is left as it is.
 - **It never reloads.** After an install, one notice in the coordinator's Pi UI names the installed version and asks you to run Pi `/reload` in every session, coordinator and workers, and to reopen the worker overview. If the install fails, one notice names the version and the command to run yourself. Nothing is added to the model's conversation, and workers are not notified.
 - **Source checkouts are skipped.** The check runs only when the extension is loaded from the folder Pi installs npm packages into (`npm/node_modules` under Pi's agent folder, or under the project's `.pi` folder). A session loaded from a local path, `-e` or a source checkout never checks, writes the timestamp or installs.
@@ -424,6 +424,10 @@ Windows/Linux validation includes a clean install, typecheck, tests, full-tree s
 Follow the [release procedure](references/releasing.md): review → choose an unused version/tag → update versions and changelog → validate → obtain explicit authorization → commit/push main → verify CI → create an annotated tag on that exact commit → push only that tag. Never trigger a second publisher, move tags, reuse published versions or blindly retry uncertain publication. Report success only after registry/artifact/linkage verification. Publishing does not install the extension or reload running sessions.
 
 The tag-only workflow is a source change for future releases; historical tags retain their original workflow snapshots. Any security findings must be resolved before the audit gate can pass.
+
+### Unreleased
+
+- Daily update check fixes: the five-second limit now covers the whole registry request including the answer, which is capped at 64 KiB, so a stalled or endless answer can no longer block later checks or fill memory. When an install fails but the new version is on disk anyway (two projects updated at the same moment), the normal "installed, reload" notice is shown instead of a failure. `intercom_list` no longer returns `lastUpdateCheck`; it stays in the config file. The install runs only when the running program is Pi's own command-line interface; otherwise the notice asks you to run `pi update` yourself.
 
 ### 0.15.0 — daily update check, worker close and monitor fixes
 

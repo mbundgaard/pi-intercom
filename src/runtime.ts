@@ -562,7 +562,9 @@ export class Intercom {
     }
     if (operation === 'list') {
       if (!me) fail('anonymous intercom_list permissions unresolved (TODO); no coordinator privileges');
-      const roster = { ...config, agents: config.agents.map(({ dashboardPort: _retired, ...agent }) => agent) };
+      // The update timestamp is extension bookkeeping, not something the model needs.
+      const { lastUpdateCheck: _bookkeeping, ...saved } = config;
+      const roster = { ...saved, agents: config.agents.map(({ dashboardPort: _retired, ...agent }) => agent) };
       return await this.workspaceMode() === 'shared-folder' ? { ...roster, workspace: 'shared project folder (not a Git repository); workers have no worktree or branch' } : roster;
     }
     if (operation === 'report_handoff') {
@@ -751,14 +753,17 @@ export class Intercom {
     let installed = await update.installed();
     assertValid();
     if (newer(latest, installed)) {
-      try { await update.install(root); }
-      catch {
-        assertValid();
+      let failed = false;
+      try { await update.install(root); } catch { failed = true; }
+      assertValid();
+      // Another project's coordinator can run the same update at the same moment, and npm then fails
+      // one of them although the package was installed. What is on disk decides, not the exit code.
+      try { installed = await update.installed(); } catch (error) { if (!failed) throw error; }
+      assertValid();
+      if (failed && newer(latest, installed)) {
         this.host.notify(`Intercom ${latest} is available but could not be installed automatically. Run \`pi update ${UPDATE_SOURCE}\` yourself, then Pi /reload in every session.`);
         return;
       }
-      installed = await update.installed();
-      assertValid();
     }
     // A pinned version or an unchanged folder is neither an install nor a failure.
     if (!newer(installed, update.current)) return;

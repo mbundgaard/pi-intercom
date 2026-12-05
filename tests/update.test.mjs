@@ -85,28 +85,78 @@ test('config accepts an absent or exact ISO lastUpdateCheck and rejects anything
 
 test('the registry request is one bounded fetch; every bad answer rejects', async () => {
   const requests = [];
-  const answer = (body, ok = true) => async (url, init) => { requests.push({ url, init }); return { ok, json: async () => (typeof body === 'function' ? body() : body) }; };
+  const answer = (body, status = 200) => async (url, init) => { requests.push({ url, init }); return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status }); };
   assert.equal(await latestVersion(answer({ name: '@comput/pi-intercom', version: '0.15.0' })), '0.15.0');
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, 'https://registry.npmjs.org/@comput%2fpi-intercom/latest');
   assert.equal(requests[0].init.redirect, 'error');
   assert.ok(requests[0].init.signal instanceof AbortSignal);
+  assert.equal(requests[0].init.signal.aborted, true, 'the request is released once settled');
   assert.equal(requests[0].init.method, undefined); assert.equal(requests[0].init.body, undefined);
+  // Just under the 64 KiB cap is still an answer.
+  const padded = JSON.stringify({ name: '@comput/pi-intercom', version: '0.15.0' }) + ' '.repeat(64 * 1024 - 60);
+  assert.equal(await latestVersion(answer(padded)), '0.15.0');
   for (const bad of [
-    answer({ name: '@comput/pi-intercom', version: '0.15.0' }, false),
+    answer({ name: '@comput/pi-intercom', version: '0.15.0' }, 500), answer({ name: '@comput/pi-intercom', version: '0.15.0' }, 404),
     answer({ name: '@comput/other', version: '0.15.0' }),
     answer({ name: '@comput/pi-intercom', version: '0.15.0-rc.1' }),
     answer({ name: '@comput/pi-intercom', version: 15 }),
-    answer({ name: '@comput/pi-intercom' }), answer(null), answer('<html>'), answer([]),
-    answer(() => { throw new SyntaxError('Unexpected token'); }),
+    answer({ name: '@comput/pi-intercom' }), answer(null), answer('<html>'), answer([]), answer(''), answer('{"name":'),
+    async () => new Response(null, { status: 200 }),
     async () => { throw new TypeError('fetch failed'); },
   ]) await assert.rejects(latestVersion(bad));
-  // A registry that never answers is cut off by the request's own timeout.
+  // A registry that never answers is cut off at the limit.
   const hanging = (_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
-  // AbortSignal.timeout does not keep the process alive by itself; a real request's socket does.
-  const started = Date.now(), alive = setTimeout(() => {}, 5000);
-  try { await assert.rejects(latestVersion(hanging, 30), /timeout|aborted/i); } finally { clearTimeout(alive); }
+  const started = Date.now();
+  await assert.rejects(latestVersion(hanging, 30), /timed out/);
   assert.ok(Date.now() - started < 2000);
+});
+
+// Headers arrive, then the body: part of it and nothing more, or more and more without end.
+function bodyResponse(t, { endless = false } = {}) {
+  const stream = { cancelled: false, pulled: 0 };
+  const chunk = new TextEncoder().encode(endless ? ' '.repeat(16 * 1024) : '{"name":"@comput/pi-intercom",');
+  const body = new ReadableStream({
+    start(controller) { if (!endless) controller.enqueue(chunk); },
+    pull(controller) { if (endless) { stream.pulled++; controller.enqueue(chunk); } },
+    cancel() { stream.cancelled = true; },
+  }, { highWaterMark: 0 });
+  const request = async (_url, init) => { stream.signal = init.signal; return new Response(body, { status: 200 }); };
+  return { stream, request };
+}
+
+test('a body that stalls after the headers settles at the limit and cancels the stream', async t => {
+  const { stream, request } = bodyResponse(t);
+  const started = Date.now();
+  await assert.rejects(latestVersion(request, 50), /update check timed out/);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 45 && elapsed < 2000, `settled after ${elapsed} ms`);
+  assert.equal(stream.signal.aborted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stream.cancelled, true, 'the connection is released');
+});
+
+test('an endless or oversized body is refused at 64 KiB instead of being buffered', async t => {
+  const { stream, request } = bodyResponse(t, { endless: true });
+  await assert.rejects(latestVersion(request, 5000), /answer is too large/);
+  assert.ok(stream.pulled >= 4 && stream.pulled <= 6, `read ${stream.pulled} chunks of 16 KiB`);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stream.cancelled, true);
+  const large = JSON.stringify({ name: '@comput/pi-intercom', version: '0.15.0', readme: 'x'.repeat(64 * 1024) });
+  await assert.rejects(latestVersion(async () => new Response(large)), /answer is too large/);
+});
+
+test('a stalled registry no longer blocks the session: the next daily check runs', async t => {
+  const stalled = [];
+  const f = await fixture(t, { latest: () => { f.calls.latest++; const { stream, request } = bodyResponse(t); stalled.push(stream); return latestVersion(request, 50); } });
+  assert.deepEqual(await f.send(), { accepted: true, completion: 'not awaited' });
+  await f.settled();
+  assert.equal(f.c.runtime.updateCheck, undefined, 'the in-flight guard is released');
+  f.state.now = START + 24 * HOUR;
+  await f.send(); await f.settled();
+  assert.equal(f.calls.latest, 2);
+  assert.ok(stalled.every(stream => stream.signal.aborted));
+  assert.deepEqual(f.updates(), []);
 });
 
 test('only the folders Pi installs npm packages into count as a managed install', async t => {
@@ -135,14 +185,44 @@ test('only the folders Pi installs npm packages into count as a managed install'
   assert.equal(await managedInstall(checkout, agent, project), false);
 });
 
-test("the install runs the running Pi's own `update` command once: no shell, no terminal output, bounded", async () => {
-  // Node running Pi's script, a compiled Pi binary, and the PATH fallback.
-  assert.deepEqual(piInvocation(['update', 'x'], ['/n/node', '/pi/cli.js'], '/n/node', () => true), { command: '/n/node', args: ['/pi/cli.js', 'update', 'x'] });
-  assert.deepEqual(piInvocation(['update', 'x'], ['/opt/pi', '/$bunfs/root/pi'], '/opt/pi', () => true), { command: '/opt/pi', args: ['update', 'x'] });
-  assert.deepEqual(piInvocation(['update', 'x'], ['C:\\pi.exe', 'B:\\~BUN\\root\\pi.exe'], 'C:\\pi.exe', () => true), { command: 'C:\\pi.exe', args: ['update', 'x'] });
-  assert.deepEqual(piInvocation(['update', 'x'], ['/n/node', '/gone/cli.js'], '/n/node', () => false), { command: 'pi', args: ['update', 'x'] });
-  assert.deepEqual(piInvocation(['update', 'x'], ['/n/node'], '/n/node', () => true), { command: 'pi', args: ['update', 'x'] });
+test("only a script that is Pi's own CLI is run: an SDK host, a compiled binary or anything unclear runs nothing", async t => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), 'intercom-update-pi-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const pkg = async (folder, manifest) => { await mkdir(folder, { recursive: true }); await writeFile(path.join(folder, 'package.json'), typeof manifest === 'string' ? manifest : JSON.stringify(manifest)); };
+  const file = async (target, text = '') => { await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, text); return target; };
+  const pi = path.join(base, 'release', 'node_modules', '@earendil-works', 'pi-coding-agent');
+  await pkg(pi, { name: '@earendil-works/pi-coding-agent', bin: { pi: 'dist/bundle/cli.js' } });
+  const cli = await file(path.join(pi, 'dist', 'bundle', 'cli.js'));
+  const otherScript = await file(path.join(pi, 'dist', 'cli.js'));
+  const binLink = path.join(base, 'release', 'node_modules', '.bin', 'pi');
+  await mkdir(path.dirname(binLink)); await symlink(cli, binLink);
+  const at = (script, exec = '/n/node') => piInvocation(['update', 'x'], ['/n/node', script], exec);
+  assert.deepEqual(await at(cli), { command: '/n/node', args: [cli, 'update', 'x'] });
+  assert.deepEqual(await at(binLink), { command: '/n/node', args: [cli, 'update', 'x'] }, 'the .bin link resolves to the CLI');
+  assert.deepEqual(await at(cli, '/usr/bin/bun'), { command: '/usr/bin/bun', args: [cli, 'update', 'x'] }, 'run with the runtime that runs Pi');
+  // A program embedding Pi through the SDK: its own script, with Pi as a dependency next to it.
+  const host = path.join(base, 'host');
+  await pkg(host, { name: 'my-agent-host', bin: { pi: 'main.js' } });
+  const hostMain = await file(path.join(host, 'main.js'));
+  await pkg(path.join(host, 'node_modules', '@earendil-works', 'pi-coding-agent'), { name: '@earendil-works/pi-coding-agent', bin: { pi: 'dist/bundle/cli.js' } });
+  // A package that only claims Pi's name, a malformed manifest and no manifest at all.
+  const impostor = path.join(base, 'impostor');
+  await pkg(impostor, { name: '@earendil-works/pi-coding-agent', bin: { pi: 'cli.js' } });
+  const impostorOther = await file(path.join(impostor, 'tool.js'));
+  const broken = path.join(base, 'broken'); await pkg(broken, '{ not json');
+  const brokenScript = await file(path.join(broken, 'cli.js'));
+  const stringBin = path.join(base, 'string-bin'); await pkg(stringBin, { name: '@earendil-works/pi-coding-agent', bin: 'cli.js' });
+  const stringBinScript = await file(path.join(stringBin, 'cli.js'));
+  const loose = await file(path.join(base, 'loose', 'cli.js'));
+  for (const script of [hostMain, otherScript, impostorOther, brokenScript, stringBinScript, loose, path.join(base, 'missing.js'), '/$bunfs/root/pi', 'B:\\~BUN\\root\\pi.exe']) {
+    assert.equal(await at(script), undefined, script);
+  }
+  assert.equal(await piInvocation(['update', 'x'], ['/opt/pi'], '/opt/pi'), undefined, 'no script: a compiled binary is not trusted');
+  // Reaching the filesystem root without any package.json is not Pi either.
+  assert.equal(await at(path.join(path.parse(base).root, 'no-such-dir', 'cli.js')), undefined);
+});
 
+test("the install runs the running Pi's own `update` command once: no shell, no terminal output, bounded", async () => {
   const spawned = [];
   const run = behaviour => (command, args, options) => {
     const child = new EventEmitter(); child.killed = 0; child.kill = () => { child.killed++; };
@@ -150,16 +230,38 @@ test("the install runs the running Pi's own `update` command once: no shell, no 
     queueMicrotask(() => behaviour(child));
     return child;
   };
-  await installUpdate('/project', run(child => child.emit('exit', 0)));
+  const located = [];
+  const locate = async args => { located.push(args); return { command: '/n/node', args: ['/pi/cli.js', ...args] }; };
+  await installUpdate('/project', run(child => child.emit('exit', 0)), undefined, locate);
   assert.equal(spawned.length, 1);
-  assert.deepEqual(spawned[0].args.slice(-2), ['update', 'npm:@comput/pi-intercom']);
+  assert.equal(spawned[0].command, '/n/node');
+  assert.deepEqual(spawned[0].args, ['/pi/cli.js', 'update', 'npm:@comput/pi-intercom']);
+  assert.deepEqual(located, [['update', 'npm:@comput/pi-intercom']]);
   assert.deepEqual(spawned[0].options, { cwd: '/project', stdio: 'ignore', windowsHide: true });
-  await assert.rejects(installUpdate('/project', run(child => child.emit('exit', 1))), /update command failed/);
-  await assert.rejects(installUpdate('/project', run(child => child.emit('exit', null, 'SIGTERM'))), /update command failed/);
-  await assert.rejects(installUpdate('/project', run(child => child.emit('error', Object.assign(new Error('spawn pi ENOENT'), { code: 'ENOENT' })))), /ENOENT/);
-  await assert.rejects(installUpdate('/project', run(() => {}), 20), /timed out/);
+  await assert.rejects(installUpdate('/project', run(child => child.emit('exit', 1)), undefined, locate), /update command failed/);
+  await assert.rejects(installUpdate('/project', run(child => child.emit('exit', null, 'SIGTERM')), undefined, locate), /update command failed/);
+  await assert.rejects(installUpdate('/project', run(child => child.emit('error', Object.assign(new Error('spawn pi ENOENT'), { code: 'ENOENT' }))), undefined, locate), /ENOENT/);
+  await assert.rejects(installUpdate('/project', run(() => {}), 20, locate), /timed out/);
   assert.equal(spawned.at(-1).child.killed, 1);
   assert.equal(spawned.length, 5, 'one attempt each, never a retry');
+  // Not Pi's CLI: nothing is spawned, and the caller treats it as a failed install.
+  await assert.rejects(installUpdate('/project', run(() => assert.fail('must not spawn')), undefined, async () => undefined), /not Pi's command-line interface/);
+  // This test process is node running the test runner, not Pi: the default lookup refuses it too.
+  await assert.rejects(installUpdate('/project', run(() => assert.fail('must not spawn'))), /not Pi's command-line interface/);
+  assert.equal(spawned.length, 5);
+});
+
+test('intercom_list does not return the update timestamp to the model; it stays in the config file', async t => {
+  const f = await fixture(t);
+  await f.send(); await f.settled();
+  assert.equal(await f.saved(), new Date(START).toISOString());
+  for (const runtime of [f.c.runtime, f.w.runtime]) {
+    const roster = await runtime.tool('list', {});
+    assert.equal(Object.hasOwn(roster, 'lastUpdateCheck'), false);
+    assert.doesNotMatch(JSON.stringify(roster), /lastUpdateCheck|2026-12-05T12:00:00/);
+    assert.equal(roster.agents.length, 2);
+  }
+  assert.equal(await f.saved(), new Date(START).toISOString(), 'listing does not change the file');
 });
 
 test('a coordinator send checks once the last check is 24 hours old, and writes the time before asking the registry', async t => {
@@ -289,6 +391,37 @@ test('a failed install is announced once with the version and the manual command
   assert.equal(f.c.notices.at(-1), 'Intercom 0.15.0 is available but could not be installed automatically. Run `pi update npm:@comput/pi-intercom` yourself, then Pi /reload in every session.');
   assert.equal(f.c.messages.length, f.conversation, 'nothing was added to the coordinator conversation');
   assert.doesNotMatch(f.w.messages.join('\n'), /0\.15\.0/);
+});
+
+test('a failed install after which the new version is on disk anyway (another project updated at the same moment) is announced as installed', async t => {
+  // npm can fail one of two simultaneous `pi update` runs with ENOTEMPTY while the other installs the package.
+  const f = await fixture(t, { install: async folder => { f.calls.install.push(folder); f.state.disk = '0.15.0'; throw new Error('PiIntercom: update command failed'); } });
+  f.state.latestVersion = '0.15.0';
+  const before = f.c.notices.length;
+  await f.send(); await f.settled();
+  assert.equal(f.calls.install.length, 1);
+  assert.equal(f.calls.installed, 2, 'read again after the failure');
+  assert.equal(f.c.notices.length, before + 1);
+  assert.equal(f.c.notices.at(-1), 'Intercom 0.15.0 is installed; this session still runs 0.14.0. Run Pi /reload in every session, coordinator and workers, and reopen the worker overview.');
+});
+
+test('a failed install is still a failure when the disk holds less than the offered version, or cannot be read again', async t => {
+  // 0.14.1 is on disk (installed earlier, not reloaded); installing 0.15.0 fails and leaves it there.
+  let reads = 0;
+  const f = await fixture(t, {
+    installed: async () => { f.calls.installed++; if (++reads > 1 && f.state.unreadable) throw new Error('EACCES'); return f.state.disk; },
+    install: async folder => { f.calls.install.push(folder); throw new Error('PiIntercom: update command failed'); },
+  });
+  f.state.latestVersion = '0.15.0'; f.state.disk = '0.14.1';
+  const before = f.c.notices.length;
+  await f.send(); await f.settled();
+  assert.equal(f.c.notices.length, before + 1);
+  assert.match(f.c.notices.at(-1), /^Intercom 0\.15\.0 is available but could not be installed automatically\./);
+  f.state.now = START + 24 * HOUR; f.state.unreadable = true; reads = 0;
+  await f.send(); await f.settled();
+  assert.equal(f.calls.install.length, 2);
+  assert.equal(f.c.notices.length, before + 2);
+  assert.match(f.c.notices.at(-1), /^Intercom 0\.15\.0 is available but could not be installed automatically\./);
 });
 
 test('an install that changes nothing (a pinned version) is neither announced nor reported as a failure', async t => {
