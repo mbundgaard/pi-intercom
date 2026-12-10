@@ -428,6 +428,7 @@ The tag-only workflow is a source change for future releases; historical tags re
 ### Unreleased
 
 - `rules.md` makes the coordinator's role firmer: it exists to stay free to communicate with the user and does no long-running work itself. Work it would wait for (a deployment, a CI or publish run, an image, a long command) or iterate through (many files, fix-and-retry loops) goes to a worker. It creates the workers it needs instead of doing the work when none exists, without holding back on their number.
+- `rules.md` tells workers to break a large assignment into smaller steps and send the coordinator a one- or two-line progress message with `intercom_send` after each step, then continue without waiting, so the coordinator does not go hours without hearing from them. The report when the assignment is finished or blocked is still required.
 
 ### 0.15.1 — update check hardening
 

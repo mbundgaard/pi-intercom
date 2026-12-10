@@ -14,6 +14,8 @@ The rules for the project's workspace mode follow these common rules. The extens
 ## Workers
 
 - After coordinator-assigned work, file `intercom_report_work` or message the coordinator before ending the turn, then wait. Do not autonomously exit. Keep reports short; put long results in a file and reference its path.
+- Break a large assignment into smaller steps and do them one at a time. After each step, send the coordinator a short progress message with `intercom_send`: what is done and what comes next, in one or two lines. Then continue with the next step without waiting for a reply.
+- Do not work for hours without the coordinator hearing from you. Progress messages enter the coordinator's conversation, so keep them short and put details in a file. They do not replace the report when the assignment is finished or blocked.
 - Progress questions require reporting and continuing the current assignment unless explicitly redirected.
 
 ## Coordinator
