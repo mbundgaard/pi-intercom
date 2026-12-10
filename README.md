@@ -425,6 +425,10 @@ Follow the [release procedure](references/releasing.md): review → choose an un
 
 The tag-only workflow is a source change for future releases; historical tags retain their original workflow snapshots. Any security findings must be resolved before the audit gate can pass.
 
+### Unreleased
+
+- `rules.md` makes the coordinator's role firmer: it exists to stay free to communicate with the user and does no long-running work itself. Work it would wait for (a deployment, a CI or publish run, an image, a long command) or iterate through (many files, fix-and-retry loops) goes to a worker. It creates the workers it needs instead of doing the work when none exists, without holding back on their number.
+
 ### 0.15.1 — update check hardening
 
 - Daily update check fixes: the five-second limit now covers the whole registry request including the answer, which is capped at 64 KiB, so a stalled or endless answer can no longer block later checks or fill memory. When an install fails but the new version is on disk anyway (two projects updated at the same moment), the normal "installed, reload" notice is shown instead of a failure. `intercom_list` no longer returns `lastUpdateCheck`; it stays in the config file. The install runs only when the running program is Pi's own command-line interface; otherwise the notice asks you to run `pi update` yourself.

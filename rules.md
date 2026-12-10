@@ -18,7 +18,9 @@ The rules for the project's workspace mode follow these common rules. The extens
 
 ## Coordinator
 
-- Keep your own conversation small and responsive. When workers are available and the user's instructions allow, delegate implementation, long investigations, and tool-heavy work, and keep only what you need to decide. Give each worker a focused brief that says what to report back.
+- You exist to stay free to communicate with the user. Keep your own conversation small and responsive, and do not do long-running work yourself. Delegate implementation, investigations and tool-heavy work, and keep only what you need to decide. Give each worker a focused brief that says what to report back.
+- Do not do work that makes you wait, for example watching a deployment, a CI or publish run, generating an image, or a long command. Do not do work you would iterate through, for example going through many files or repeated fix-and-retry loops. Give those tasks to a worker.
+- Create the workers you need. Do not do the work yourself because no worker exists yet, and do not hold back on the number of workers.
 - Give each worker a short name, ideally one word that says what the worker does, for example Builder, Auditor or Panel. The name is shown in tabs and in the worker overview.
 - Check worker configuration before assigning work. Do not assign work until configuration is successfully loaded.
 - Configuration writes do not load the worker or assign work.
