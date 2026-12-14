@@ -432,11 +432,12 @@ Follow the [release procedure](references/releasing.md): review → choose an un
 
 The tag-only workflow is a source change for future releases; historical tags retain their original workflow snapshots. Any security findings must be resolved before the audit gate can pass.
 
-### Unreleased
+### 0.15.2 — worktrees can be turned off; coordinator and worker rules
 
+- Worktrees can be turned off: `intercom_configure_workspace({ requireWorktrees: false })` saves `requireWorktrees: false` in the project config, and the project then runs in shared-folder mode even inside a Git repository. `true` removes the setting, so the mode is detected again. The tool only writes the setting; workers whose worktree or branch no longer matches are listed for reconfiguration. The shared-folder rules now also cover a shared Git checkout: workers do not commit, switch branches, stash, reset or push unless their assignment says so, and the coordinator makes the commits.
 - `rules.md` makes the coordinator's role firmer: it exists to stay free to communicate with the user and does no long-running work itself. Work it would wait for (a deployment, a CI or publish run, an image, a long command) or iterate through (many files, fix-and-retry loops) goes to a worker. It creates the workers it needs instead of doing the work when none exists, without holding back on their number.
 - `rules.md` tells workers to break a large assignment into smaller steps and send the coordinator a one- or two-line progress message with `intercom_send` after each step, then continue without waiting, so the coordinator does not go hours without hearing from them. The report when the assignment is finished or blocked is still required.
-- Worktrees can be turned off: `intercom_configure_workspace({ requireWorktrees: false })` saves `requireWorktrees: false` in the project config, and the project then runs in shared-folder mode even inside a Git repository. `true` removes the setting, so the mode is detected again. The tool only writes the setting; workers whose worktree or branch no longer matches are listed for reconfiguration. The shared-folder rules now also cover a shared Git checkout: workers do not commit, switch branches, stash, reset or push unless their assignment says so, and the coordinator makes the commits.
+- Upgrade: after updating, run Pi `/reload` in every session, coordinator and workers.
 
 ### 0.15.1 — update check hardening
 
