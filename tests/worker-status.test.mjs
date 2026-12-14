@@ -108,7 +108,7 @@ test('configuration and workspace follow the workspace mode', () => {
   }
   let shared = entry('shared-folder');
   assert.equal(shared.configuration, 'configured (not proof of loaded configuration)');
-  assert.equal(shared.workspace, 'shared project folder (not a Git repository)');
+  assert.equal(shared.workspace, 'shared project folder');
   assert.equal(shared.worktree, null); assert.equal(shared.branch, null);
 
   Object.assign(agent, { worktree: '.worker', branch: 'work/test' });

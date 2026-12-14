@@ -331,7 +331,7 @@ test('shared-folder mode: a folder outside any repository configures, reloads, r
   const f = await runtimes(t, { validateWorkspace }, plainFolder);
   const before = await readFile(f.c.store.file, 'utf8');
   for (const extra of [workspaceFields, { worktree: '.worker' }, { branch: 'work/test' }]) {
-    await assert.rejects(f.c.tool('configure_worker', { ...f.values, ...extra }), /not inside a Git repository.*cannot have a worktree or branch/);
+    await assert.rejects(f.c.tool('configure_worker', { ...f.values, ...extra }), /in shared-folder mode workers share the project folder and cannot have a worktree or branch/);
   }
   assert.equal(await readFile(f.c.store.file, 'utf8'), before);
   assert.match(await f.w.beforeRunInstructions(), /Anonymous\/unloaded worker/);
@@ -506,4 +506,102 @@ test('shared-folder mode: the coordinator is told which workers still carry a wo
   assert.match(await f.c.beforeRunInstructions(), /Workers that still have a worktree or branch: \["Branchy"\]/);
   await f.c.tool('remove_worker', { to: 'Branchy' });
   assert.doesNotMatch(await f.c.beforeRunInstructions(), /still have a worktree or branch/);
+});
+
+test('turning the worktree requirement off inside a real repository gives shared-folder mode end to end, without detection', async t => {
+  const f = await runtimes(t);
+  const root = await realpath(f.root);
+  assert.equal(await f.c.workspaceMode(), 'worktrees', 'setting absent: a repository is detected');
+  assert.deepEqual(await f.c.tool('configure_workspace', { requireWorktrees: false }), { written: true, requireWorktrees: false, workspaceMode: 'shared-folder', workersReloaded: false });
+  assert.equal(JSON.parse(await readFile(f.c.store.file, 'utf8')).requireWorktrees, false);
+  assert.equal(await detectWorkspaceMode(f.root), 'worktrees', 'the folder is still a repository');
+
+  await assert.rejects(f.c.tool('configure_worker', f.values), /in shared-folder mode workers share the project folder and cannot have a worktree or branch/);
+  const { worktree, branch, ...shared } = f.values;
+  await f.c.tool('configure_worker', shared);
+  await f.c.tool('reload_worker', { to: 'Builder' });
+  assert.deepEqual(f.checks, [], 'no Git validation');
+  const prompt = await f.w.beforeRunInstructions();
+  assert.ok(prompt.includes(`you work directly in the project folder ${root}.`));
+  assert.match(prompt, /It is shared with every other session\. Worktrees are turned off for this project, so in a Git repository every session also shares one checkout\./);
+  assert.doesNotMatch(prompt, /not a Git repository|Worktree:|Branch:|NOT READY/);
+  const coordinator = await f.c.beforeRunInstructions();
+  assert.match(coordinator, /Workspace mode: shared-folder\. Worktrees are turned off for this project; workers have no worktree or branch/);
+  assert.doesNotMatch(coordinator, /not a Git repository|incomplete configuration|still have a worktree/);
+
+  const roster = await f.c.tool('list', {});
+  assert.equal(roster.workspace, 'shared project folder; workers have no worktree or branch');
+  assert.equal(roster.requireWorktrees, false);
+  const status = (await f.c.tool('worker_status', { name: 'Builder' })).workers[0];
+  assert.equal(status.configuration, 'configured (not proof of loaded configuration)');
+  assert.equal(status.workspace, 'shared project folder');
+  await f.w.report();
+  assert.match(f.messages.at(-1).text, /"workspaceState":"loaded"/);
+  await f.c.tool('send', { to: 'Builder', subject: 'Test subject', message: 'Change only notes.txt' });
+  assert.match(f.messages.at(-1).text, /Change only notes\.txt/);
+
+  // With the requirement off the mode needs no detection, so a failing detection changes nothing.
+  f.c.options.detectWorkspaceMode = async () => { throw new Error('PiIntercom: cannot determine whether the project folder is inside a Git repository (EACCES); not assuming a shared folder'); };
+  assert.match(await f.w.beforeRunInstructions(), /you work directly in the project folder/);
+  assert.equal((await f.c.tool('list', {})).workspace, 'shared project folder; workers have no worktree or branch');
+  f.c.options.detectWorkspaceMode = undefined;
+
+  await f.w.close();
+  await f.c.tool('resume_worker', { to: 'Builder', confirmClosed: true });
+  assert.deepEqual(f.launches.map(launch => launch.sessionId), ['w']);
+  assert.deepEqual(f.checks, []);
+});
+
+test('switching the requirement off lists worktree workers for reconfiguration; switching it on again restores detection', async t => {
+  const f = await runtimes(t); await f.configure();
+  assert.match(await f.w.beforeRunInstructions(), /Branch: work\/test/);
+  await f.c.tool('configure_workspace', { requireWorktrees: false });
+  // No automatic migration: the existing entry is kept and the worker is not ready until reconfigured.
+  assert.equal(JSON.parse(await readFile(f.c.store.file, 'utf8')).agents.find(a => a.sessionId === 'w').worktree, workspaceFields.worktree);
+  assert.match(await f.c.beforeRunInstructions(), /Workers that still have a worktree or branch: \["Builder"\]\. They are not ready\./);
+  assert.match(await f.w.beforeRunInstructions(), /NOT READY.*cannot have a worktree or branch/);
+  assert.equal(f.w.responsibility, undefined);
+  assert.equal((await f.c.tool('worker_status', { name: 'Builder' })).workers[0].configuration, 'reconfiguration_required');
+  await assert.rejects(f.c.tool('reload_worker', { to: 'Builder' }), /cannot have a worktree or branch/);
+  await assert.rejects(f.c.tool('resume_worker', { to: 'Builder', confirmClosed: true }), /cannot have a worktree or branch/);
+
+  const { worktree, branch, ...shared } = f.values;
+  await f.c.tool('configure_worker', shared);
+  await f.c.tool('reload_worker', { to: 'Builder' });
+  assert.match(await f.w.beforeRunInstructions(), /you work directly in the project folder/);
+  assert.doesNotMatch(await f.c.beforeRunInstructions(), /still have a worktree/);
+
+  // On again: the setting is removed and detection decides, so the shared worker is now incomplete.
+  assert.deepEqual(await f.c.tool('configure_workspace', { requireWorktrees: true }), { written: true, requireWorktrees: true, workspaceMode: 'worktrees', workersReloaded: false });
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(f.c.store.file, 'utf8')), 'requireWorktrees'), false);
+  assert.match(await f.c.beforeRunInstructions(), /Workers with incomplete configuration: \["Builder"\]/);
+  assert.match(await f.w.beforeRunInstructions(), /NOT READY.*requires worktree and branch/);
+  await f.c.tool('configure_worker', f.values);
+  await f.c.tool('reload_worker', { to: 'Builder' });
+  assert.match(await f.w.beforeRunInstructions(), /Branch: work\/test/);
+});
+
+test('outside a repository the setting never makes workers unusable; the tool is coordinator-only and validates input', async t => {
+  const f = await runtimes(t, {}, plainFolder);
+  assert.equal(await f.c.workspaceMode(), 'shared-folder', 'setting absent: no repository is detected');
+  await f.configure();
+  for (const requireWorktrees of [true, false, true]) {
+    const result = await f.c.tool('configure_workspace', { requireWorktrees });
+    assert.deepEqual(result, { written: true, requireWorktrees, workspaceMode: 'shared-folder', workersReloaded: false });
+    const prompt = await f.w.beforeRunInstructions();
+    assert.match(prompt, /you work directly in the project folder/);
+    assert.match(prompt, requireWorktrees ? /is not a Git repository/ : /Worktrees are turned off for this project/);
+    assert.match(await f.c.beforeRunInstructions(), requireWorktrees ? /The project folder is not a Git repository;/ : /Worktrees are turned off for this project;/);
+  }
+  const before = await readFile(f.c.store.file, 'utf8');
+  await assert.rejects(f.w.tool('configure_workspace', { requireWorktrees: false }), /coordinator permission required/);
+  for (const args of [{}, { requireWorktrees: 'false' }, { requireWorktrees: 0 }, { requireWorktrees: null }, { requireWorktrees: false, mode: 'shared-folder' }, { autoOpen: false }]) {
+    await assert.rejects(f.c.tool('configure_workspace', args), /configure_workspace requires requireWorktrees: true or false only/, JSON.stringify(args));
+  }
+  assert.equal(await readFile(f.c.store.file, 'utf8'), before);
+  assert.match(await f.w.beforeRunInstructions(), /Identity: Builder/);
+
+  const config = await f.c.store.read();
+  for (const value of [true, false]) assert.equal(validateConfig({ ...config, requireWorktrees: value }).requireWorktrees, value);
+  for (const value of ['false', 0, 1, null, {}, []]) assert.throws(() => validateConfig({ ...config, requireWorktrees: value }), /invalid requireWorktrees/, JSON.stringify(value));
 });

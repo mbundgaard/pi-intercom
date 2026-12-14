@@ -65,7 +65,7 @@ export function workerStatusPage(snapshot: ObservationSnapshot, options: { name?
     const entry = { sessionId: agent.sessionId, name: agent.name, description: agent.description,
       worktree: agent.worktree ?? null, branch: agent.branch ?? null,
       // Shared-folder workers are complete without workspace fields; leftover fields need reconfiguration.
-      ...(shared ? { workspace: 'shared project folder (not a Git repository)' } : {}),
+      ...(shared ? { workspace: 'shared project folder' } : {}),
       configuration: (shared ? agent.worktree === undefined && agent.branch === undefined : agent.worktree && agent.branch) ? 'configured (not proof of loaded configuration)' : 'reconfiguration_required',
       ...workerObservation(snapshot, agent.sessionId, now),
       connection: currentConnection(agent.sessionId, snapshot.connections, now),

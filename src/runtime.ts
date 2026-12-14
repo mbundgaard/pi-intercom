@@ -295,8 +295,13 @@ export class Intercom {
     this.loadedWorkspace = undefined;
     this.workspaceIssue = reason;
   }
-  /** Never cached: the project folder can become a repository between checks. */
-  workspaceMode(): Promise<WorkspaceMode> {
+  /**
+   * Never cached: the project folder can become a repository between checks. With the worktree
+   * requirement turned off the mode is shared-folder and nothing is detected; otherwise detection
+   * decides and fails closed.
+   */
+  async workspaceMode(config?: Config): Promise<WorkspaceMode> {
+    if ((config ?? (await this.state()).config).requireWorktrees === false) return 'shared-folder';
     return (this.options.detectWorkspaceMode ?? detectWorkspaceMode)(this.store.root);
   }
   /** Worktrees mode validates with Git. Shared-folder mode has nothing to validate once stale workspace fields are ruled out. */
@@ -316,13 +321,14 @@ export class Intercom {
         this.invalidateWorkspace('worker is not configured');
         return 'Anonymous/unloaded worker: wait for coordinator configuration and separate reload; do not treat registration as authorization to work.';
       }
-      const mode = await this.workspaceMode();
+      const mode = await this.workspaceMode(config), turnedOff = config.requireWorktrees === false;
       assertValid();
       if (me.coordinator) {
         const identity = `Identity: ${me.name} (${me.sessionId}). Responsibility: ${me.description}.\nProject/configuration root: ${this.store.root}.`;
         if (mode === 'shared-folder') {
           const leftover = config.agents.filter(a => !a.coordinator && (a.worktree !== undefined || a.branch !== undefined)).map(a => a.name);
-          return `${identity}\nWorkspace mode: shared-folder. The project folder is not a Git repository; workers have no worktree or branch and every session works directly in this folder.` +
+          const reason = turnedOff ? 'Worktrees are turned off for this project' : 'The project folder is not a Git repository';
+          return `${identity}\nWorkspace mode: shared-folder. ${reason}; workers have no worktree or branch and every session works directly in this folder.` +
             (leftover.length ? `\nWorkers that still have a worktree or branch: ${JSON.stringify(leftover)}. They are not ready. Update each with intercom_configure_worker without worktree and branch, then call intercom_reload_worker. Do not assign work until configuration is successfully loaded.` : '');
         }
         const missing = config.agents.filter(a => !a.coordinator && (!a.worktree || !a.branch)).map(a => a.name);
@@ -338,7 +344,8 @@ export class Intercom {
       if (!fresh.me || !sameResponsibility(me, fresh.me)) fail('worker configuration changed during validation; successful reload required');
       this.loadedWorkspace = workspace;
       this.workspaceIssue = undefined;
-      if (workspace === 'shared-folder') return `Identity: ${me.name} (${me.sessionId}). Responsibility: ${me.description}.\nProject/configuration root: ${this.store.root}.\nWorkspace: you work directly in the project folder ${this.store.root}. It is shared with every other session and is not a Git repository.`;
+      if (workspace === 'shared-folder') return `Identity: ${me.name} (${me.sessionId}). Responsibility: ${me.description}.\nProject/configuration root: ${this.store.root}.\nWorkspace: you work directly in the project folder ${this.store.root}. ` +
+        (turnedOff ? 'It is shared with every other session. Worktrees are turned off for this project, so in a Git repository every session also shares one checkout.' : 'It is shared with every other session and is not a Git repository.');
       return `Identity: ${me.name} (${me.sessionId}). Responsibility: ${me.description}.\nProject/configuration root: ${this.store.root}.\nWorktree: ${workspace.worktree}. Branch: ${workspace.branch}.\nChange files only in that worktree, on that branch. Your tools still start in the project root; use explicit worktree paths.`;
     } catch (error) {
       // Hook exceptions are not an execution gate in Pi: always return explicit
@@ -366,7 +373,7 @@ export class Intercom {
       if (!me) fail('worker not configured; configure_worker must run before reload_worker');
       if (!me.coordinator && this.host.busy()) fail('worker configuration reload requires an idle worker');
       this.invalidateWorkspace('configuration reload has not completed');
-      const workspace = me.coordinator ? undefined : await this.validateWorkspace(me, await this.workspaceMode());
+      const workspace = me.coordinator ? undefined : await this.validateWorkspace(me, await this.workspaceMode(config));
       assertValid();
       const selection = config.models?.[me.coordinator ? 'coordinator' : 'worker'];
       await this.applyConfiguredModel(selection);
@@ -462,7 +469,7 @@ export class Intercom {
         record('registration.received', { ...metadata, port: message.payload.port as number });
         notify('registration', JSON.stringify({ sessionId: message.from, port: message.payload.port, projectDirectory }) + '\nThis is connection information, not a work assignment. Configure explicitly, then reload separately.');
       } else {
-        const mode = await this.workspaceMode();
+        const mode = await this.workspaceMode(config);
         assertValid();
         // Shared-folder workers are complete without workspace fields; a leftover field is never accepted as loaded.
         const complete = !!sender && (mode === 'worktrees' ? !!(sender.worktree && sender.branch) : sender.worktree === undefined && sender.branch === undefined);
@@ -551,7 +558,7 @@ export class Intercom {
       const snapshot = await readObservationSnapshot(this.store.root);
       assertValid();
       if (args.probe !== undefined && typeof args.probe !== 'boolean') fail('probe must be a boolean');
-      const pageOptions = { name: args.name as string | undefined, offset: args.offset as number | undefined, limit: args.limit as number | undefined, workspaceMode: await this.workspaceMode() };
+      const pageOptions = { name: args.name as string | undefined, offset: args.offset as number | undefined, limit: args.limit as number | undefined, workspaceMode: await this.workspaceMode(config) };
       assertValid();
       const page = workerStatusPage(snapshot, pageOptions);
       if (!args.probe) return page;
@@ -565,7 +572,7 @@ export class Intercom {
       // The update timestamp is extension bookkeeping, not something the model needs.
       const { lastUpdateCheck: _bookkeeping, ...saved } = config;
       const roster = { ...saved, agents: config.agents.map(({ dashboardPort: _retired, ...agent }) => agent) };
-      return await this.workspaceMode() === 'shared-folder' ? { ...roster, workspace: 'shared project folder (not a Git repository); workers have no worktree or branch' } : roster;
+      return await this.workspaceMode(config) === 'shared-folder' ? { ...roster, workspace: 'shared project folder; workers have no worktree or branch' } : roster;
     }
     if (operation === 'report_handoff') {
       if (!me || me.coordinator || !this.responsibility || !this.handoff) fail('report_handoff requires a configured, responsibility-loaded worker');
@@ -623,6 +630,19 @@ export class Intercom {
       assertValid();
       return { written: true, monitor: monitorSettings(updated), paneEffects: false };
     }
+    if (operation === 'configure_workspace') {
+      if (Object.keys(args).length !== 1 || typeof args.requireWorktrees !== 'boolean') fail('configure_workspace requires requireWorktrees: true or false only');
+      // Writes the setting only: workers are neither reconfigured nor reloaded. "On" removes the
+      // setting, so the mode is detected again and stays shared-folder outside a repository.
+      const updated = await this.store.update(id, current => {
+        if (args.requireWorktrees) delete current.requireWorktrees;
+        else current.requireWorktrees = false;
+      }, assertValid);
+      assertValid();
+      const workspaceMode = await this.workspaceMode(updated).catch(() => 'undetermined');
+      assertValid();
+      return { written: true, requireWorktrees: updated.requireWorktrees !== false, workspaceMode, workersReloaded: false };
+    }
     if (operation === 'open_monitor' || operation === 'close_monitor') {
       return this.operateMonitor(operation, args);
     }
@@ -635,7 +655,7 @@ export class Intercom {
       assertConfigurable();
       const relative = await directory(this.store.root, args.projectDirectory as string);
       assertConfigurable();
-      const mode = await this.workspaceMode();
+      const mode = await this.workspaceMode(config);
       assertConfigurable();
       const candidate: Agent = { sessionId: args.sessionId as string, name: args.name as string, description: args.description as string,
         port: args.port as number, projectDirectory: relative, worktree: args.worktree as string | undefined, branch: args.branch as string | undefined, coordinator: false };
@@ -681,7 +701,7 @@ export class Intercom {
       return { accepted: true, completion: 'not awaited' };
     }
     if (operation === 'resume_worker') {
-      await this.validateWorkspace(target, await this.workspaceMode());
+      await this.validateWorkspace(target, await this.workspaceMode(config));
       assertValid();
       if (args.confirmClosed !== true) fail('Resume requires explicit user confirmation that the previous worker session is closed (confirmClosed:true). Disconnected alone is not proof of closure.');
       if (this.resumeFences.has(target.sessionId)) fail('Resume already in flight or awaiting worker status; outcome may be uncertain. Inspect the worker before any retry; no automatic relaunch.');

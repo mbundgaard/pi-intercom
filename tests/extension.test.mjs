@@ -359,7 +359,7 @@ test('single extension registers all agreed tools without starting resources in 
     registerFlag: (name, options) => flags.set(name, options), getFlag: () => assert.fail('flags resolve only during session_start') });
   assert.equal(flags.get('intercom-root').type, 'string');
   assert.equal(flags.get('intercom-root').default, undefined);
-  assert.equal(tools.size, 20);
+  assert.equal(tools.size, 21);
   assert.equal(tools.get('intercom_configure_monitor').parameters.minProperties, 1);
   assert.equal(tools.get('intercom_configure_monitor').parameters.additionalProperties, false);
   for (const name of ['intercom_open_monitor', 'intercom_configure_monitor']) {
@@ -478,6 +478,31 @@ function interceptRulesReads(t, answer) {
   const packaged = name => original.call(fsPromises, new URL(`../${name}`, import.meta.url), 'utf8');
   return { reads, packaged };
 }
+
+test('a repository with worktrees turned off gets the shared-folder rules; turning them on again gets the worktrees rules', supportedHost, async t => {
+  const a = await adapter(t); await a.start();
+  const [common, worktrees, sharedFolder] = await Promise.all(['rules.md', 'rules-worktrees.md', 'rules-shared-folder.md'].map(file => readFile(new URL(`../${file}`, import.meta.url), 'utf8')));
+  assert.equal((await a.prompt()).systemPrompt.split(`${common}\n${worktrees}`).length, 2);
+  await a.invoke('configure_workspace', { requireWorktrees: false });
+  let prompt = (await a.prompt()).systemPrompt;
+  assert.equal(prompt.split(`${common}\n${sharedFolder}`).length, 2);
+  assert.ok(!prompt.includes(worktrees), 'no worktree rules with the requirement off');
+  assert.match(prompt, /Workspace mode: shared-folder\. Worktrees are turned off for this project;/);
+  // The shared-folder rules hold in a repository too: shared checkout, workers do not commit, the coordinator does.
+  assert.match(sharedFolder, /If the project folder is a Git repository, all sessions share one checkout and one branch\./);
+  assert.match(sharedFolder, /In a Git repository, do not commit, switch branches, stash, reset or push unless your assignment says so\./);
+  assert.match(sharedFolder, /In a Git repository, you make the commits\./);
+  assert.match(sharedFolder, /If the project folder is not a Git repository, there is no history at all\. Do not run `git init`/);
+  assert.doesNotMatch(sharedFolder, /^The project folder is not inside a Git repository/m);
+  await a.invoke('configure_workspace', { requireWorktrees: true });
+  prompt = (await a.prompt()).systemPrompt;
+  assert.equal(prompt.split(`${common}\n${worktrees}`).length, 2);
+  assert.ok(!prompt.includes(sharedFolder));
+  const tool = a.tools.get('intercom_configure_workspace');
+  assert.deepEqual(tool.parameters.required, ['requireWorktrees']);
+  assert.equal(tool.parameters.additionalProperties, false);
+  assert.match(tool.description, /^Coordinator only\./);
+});
 
 test('rules are read once when the extension loads; files replaced on disk afterwards do not reach a session that has not reloaded', supportedHost, async t => {
   let replaced = false;

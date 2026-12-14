@@ -36,6 +36,8 @@ export interface Config {
   version: 1; multiplexer: 'herdr' | 'none'; agents: Agent[]; monitor?: MonitorSettings; models?: ModelSettings;
   /** ISO time of the last attempt to check for a newer release. Absent means never checked. */
   lastUpdateCheck?: string;
+  /** `false` turns the worktree requirement off: shared-folder mode even inside a Git repository. Absent or `true`: the mode is detected. */
+  requireWorktrees?: boolean;
 }
 export function monitorSettings(config: Config): MonitorSettings {
   return config.monitor ? { ...config.monitor } : { autoOpen: true, placement: 'coordinator-tab' };
@@ -62,12 +64,12 @@ export function requireWorkspace(agent: Pick<Agent, 'worktree' | 'branch'>): ass
   if (agent.worktree === undefined || agent.branch === undefined) fail('worker requires worktree and branch; reconfigure before reload or resume');
   workspaceField(agent.worktree, 'worktree'); workspaceField(agent.branch, 'branch');
 }
-/** Derived from the project folder on every check (see detectWorkspaceMode); never stored or chosen. */
+/** Detected from the project folder on every check (see detectWorkspaceMode), unless `requireWorktrees: false` selects shared-folder. */
 export type WorkspaceMode = 'worktrees' | 'shared-folder';
 /** Shared-folder mode refuses workspace fields instead of ignoring them: a stale worktree must never fall back to the project folder. */
 export function requireWorkspaceFor(mode: WorkspaceMode, agent: Pick<Agent, 'worktree' | 'branch'>): void {
   if (mode === 'worktrees') return requireWorkspace(agent);
-  if (agent.worktree !== undefined || agent.branch !== undefined) fail('the project folder is not inside a Git repository, so workers share it and cannot have a worktree or branch; configure the worker without them');
+  if (agent.worktree !== undefined || agent.branch !== undefined) fail('in shared-folder mode workers share the project folder and cannot have a worktree or branch; configure the worker without them');
 }
 export function relativeDirectory(value: unknown): asserts value is string {
   text(value, 'projectDirectory');
@@ -78,6 +80,7 @@ export function validateConfig(value: unknown): Config {
   if (!c || c.version !== 1 || !['herdr', 'none'].includes(c.multiplexer) || !Array.isArray(c.agents)) fail('invalid config schema/version');
   if (c.monitor !== undefined) validateMonitorSettings(c.monitor);
   if (c.models !== undefined) validateModels(c.models);
+  if (c.requireWorktrees !== undefined && typeof c.requireWorktrees !== 'boolean') fail('invalid requireWorktrees');
   if (c.lastUpdateCheck !== undefined) {
     const time = typeof c.lastUpdateCheck === 'string' ? Date.parse(c.lastUpdateCheck) : NaN;
     if (!Number.isFinite(time) || new Date(time).toISOString() !== c.lastUpdateCheck) fail('invalid lastUpdateCheck');
